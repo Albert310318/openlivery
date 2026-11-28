@@ -13,9 +13,11 @@ from ..config import get_settings
 from ..database import get_db
 from ..deps import get_current_user
 from ..models import Agent, Client, Conversation, Message, User, WhatsAppChannel, now_utc
+from ..models_stationery_access import StationeryClientAdmin
 from ..schemas import (
     WhatsAppChannelOut,
     WhatsAppChannelUpdate,
+    WhatsAppChannelTestModeUpdate,
     WhatsAppActivationFailure,
     WhatsAppInbound,
     WhatsAppInboundResult,
@@ -31,19 +33,54 @@ from ..services.subscriptions import (
     resolve_activation_transport_failure,
 )
 from ..services.whatsapp import bridge_command
-from ..services.whatsapp_inbound import InboundMessage, process_inbound
+from ..services.whatsapp_inbound import InboundMessage, process_inbound, stationery_inbound_is_rejected
+from ..services.stationery_quotation_delivery import QrWhatsAppDocumentAdapter
+from ..services.stationery_access import StationeryAdminDenied, require_stationery_client_admin
+from ..services.whatsapp_qr_test_mode import (
+    PAPELERIA_MV_AGENT_ID,
+    PAPELERIA_MV_CLIENT_ID,
+    is_active_test_channel,
+    record_test_receipt,
+)
 
 
 router = APIRouter(prefix="/whatsapp", tags=["WhatsApp"])
 internal_router = APIRouter(prefix="/internal/whatsapp", tags=["WhatsApp internal"])
 
 
+def _client_for_channel_user(db: Session, user: User, client_id: uuid.UUID) -> Client:
+    """Resolve a channel tenant without letting an agency peer select a stationery client."""
+
+    client = db.get(Client, client_id)
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found")
+    if user.is_vendiq_admin:
+        return client
+
+    is_stationery_client = db.scalar(
+        select(StationeryClientAdmin.client_id)
+        .where(StationeryClientAdmin.client_id == client_id)
+        .limit(1)
+    ) is not None
+    if is_stationery_client:
+        try:
+            return require_stationery_client_admin(db, user, client_id)
+        except StationeryAdminDenied as exc:
+            raise HTTPException(status_code=404, detail="Client not found") from exc
+
+    if client.agency_id != user.agency_id:
+        raise HTTPException(status_code=404, detail="Client not found")
+    if getattr(user, "restaurant_client_id", None) and client.id != user.restaurant_client_id:
+        raise HTTPException(status_code=404, detail="Client not found")
+    return client
+
+
 def _channel_for_user(db: Session, user: User, client_id: uuid.UUID) -> WhatsAppChannel:
-    query = select(WhatsAppChannel).where(WhatsAppChannel.client_id == client_id)
-    if not user.is_vendiq_admin:
-        query = query.where(WhatsAppChannel.agency_id == user.agency_id)
-        if getattr(user, "restaurant_client_id", None):
-            query = query.where(WhatsAppChannel.client_id == user.restaurant_client_id)
+    client = _client_for_channel_user(db, user, client_id)
+    query = select(WhatsAppChannel).where(
+        WhatsAppChannel.client_id == client.id,
+        WhatsAppChannel.agency_id == client.agency_id,
+    )
     channel = db.scalar(query)
     if not channel:
         raise HTTPException(status_code=404, detail="This client does not have WhatsApp configured yet")
@@ -62,6 +99,7 @@ def _public_channel(channel: WhatsAppChannel) -> dict:
         "qr_code": qr_code,
         "last_error": channel.last_error,
         "is_enabled": channel.is_enabled,
+        "test_mode_enabled": is_active_test_channel(channel),
         "has_session": bool(channel.encrypted_auth_state),
         "last_connected_at": channel.last_connected_at,
         "created_at": channel.created_at,
@@ -98,24 +136,22 @@ def configure_channel(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    client_query = select(Client).where(Client.id == client_id)
-    if not user.is_vendiq_admin:
-        client_query = client_query.where(Client.agency_id == user.agency_id)
-        if getattr(user, "restaurant_client_id", None):
-            client_query = client_query.where(Client.id == user.restaurant_client_id)
-    client = db.scalar(client_query)
-    if not client:
-        raise HTTPException(status_code=404, detail="Client not found")
-    agent_query = select(Agent).where(Agent.id == payload.agent_id, Agent.client_id == client.id)
-    if not user.is_vendiq_admin:
-        agent_query = agent_query.where(Agent.agency_id == user.agency_id)
-        if getattr(user, "restaurant_client_id", None):
-            agent_query = agent_query.where(Agent.client_id == user.restaurant_client_id)
+    client = _client_for_channel_user(db, user, client_id)
+    agent_query = select(Agent).where(
+        Agent.id == payload.agent_id,
+        Agent.client_id == client.id,
+        Agent.agency_id == client.agency_id,
+        Agent.is_active.is_(True),
+    )
     agent = db.scalar(agent_query)
     if not agent:
-        raise HTTPException(status_code=400, detail="Select an agent that belongs to this client")
+        raise HTTPException(status_code=400, detail="Select an active agent that belongs to this client")
     channel = db.scalar(select(WhatsAppChannel).where(WhatsAppChannel.client_id == client.id))
     if channel:
+        # Re-assignment always requires a fresh, explicit test-mode decision.
+        # A previously enabled flag must never follow an agent change.
+        if channel.agent_id != agent.id:
+            channel.test_mode_enabled = False
         channel.agent_id = agent.id
         channel.is_enabled = True
     else:
@@ -126,9 +162,74 @@ def configure_channel(
     return _public_channel(channel)
 
 
+@router.put("/channels/{client_id}/test-mode", response_model=WhatsAppChannelOut)
+def configure_papeleria_mv_test_mode(
+    client_id: uuid.UUID,
+    payload: WhatsAppChannelTestModeUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Explicit, fail-closed control for the single approved QR test channel.
+
+    Enabling is allowed only while disconnected, so the bridge obtains the
+    gate before a QR session can receive media.  Disabling never replays the
+    receipts captured while the gate was enabled.
+    """
+
+    if client_id != PAPELERIA_MV_CLIENT_ID:
+        raise HTTPException(status_code=404, detail="Client not found")
+    client = db.get(Client, client_id)
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found")
+    if not user.is_vendiq_admin:
+        try:
+            # This endpoint deliberately does not fall back to same-agency
+            # channel access: it is restricted to an explicit stationery
+            # client administrator.
+            client = require_stationery_client_admin(db, user, client_id)
+        except StationeryAdminDenied as exc:
+            raise HTTPException(status_code=404, detail="Client not found") from exc
+    channel = db.scalar(
+        select(WhatsAppChannel).where(
+            WhatsAppChannel.client_id == client.id,
+            WhatsAppChannel.agency_id == client.agency_id,
+        )
+    )
+    if channel is None:
+        raise HTTPException(status_code=404, detail="This client does not have WhatsApp configured yet")
+    if channel.agent_id != PAPELERIA_MV_AGENT_ID:
+        raise HTTPException(status_code=409, detail="The QR channel is not assigned to the approved test agent")
+    agent = db.scalar(
+        select(Agent.id).where(
+            Agent.id == PAPELERIA_MV_AGENT_ID,
+            Agent.client_id == client.id,
+            Agent.agency_id == client.agency_id,
+            Agent.is_active.is_(True),
+        )
+    )
+    if agent is None:
+        raise HTTPException(status_code=409, detail="The approved test agent is unavailable")
+    if payload.enabled and channel.status not in {"disconnected", "error"}:
+        raise HTTPException(status_code=409, detail="Disconnect the QR channel before enabling test mode")
+    channel.test_mode_enabled = payload.enabled
+    channel.updated_at = now_utc()
+    db.commit()
+    db.refresh(channel)
+    return _public_channel(channel)
+
+
 @router.post("/channels/{client_id}/connect", response_model=WhatsAppChannelOut)
 async def connect_channel(client_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     channel = _channel_for_user(db, user, client_id)
+    # Papeleria MV's controlled QR trial is fail-closed.  This check must stay
+    # before any state mutation or bridge call: otherwise an administrator
+    # could obtain a QR session in the interval between channel assignment and
+    # explicit test-mode activation.
+    if channel.client_id == PAPELERIA_MV_CLIENT_ID and not is_active_test_channel(channel):
+        raise HTTPException(
+            status_code=409,
+            detail="Enable the Papeleria MV QR test mode with the approved agent before connecting",
+        )
     channel.status = "connecting"
     channel.last_error = None
     channel.is_enabled = True
@@ -172,6 +273,7 @@ def internal_channel(channel_id: uuid.UUID, db: Session = Depends(get_db)):
         "client_id": str(channel.client_id),
         "agent_id": str(channel.agent_id),
         "enabled": channel.is_enabled,
+        "test_mode_enabled": is_active_test_channel(channel),
         "auth_state": auth_state,
     }
 
@@ -228,30 +330,48 @@ async def inbound_message(channel_id: uuid.UUID, payload: WhatsAppInbound, db: S
     if not channel.is_enabled:
         raise HTTPException(status_code=409, detail="The channel is disconnected")
 
-    media_bytes = None
+    # This is deliberately before InboundMessage construction, sender checks,
+    # base64 decoding and the shared pipeline.  Test receipts cannot be
+    # replayed: they are not conversations, evidence, or processing jobs.
+    if is_active_test_channel(channel):
+        record_test_receipt(
+            db,
+            channel=channel,
+            external_message_id=payload.external_message_id,
+            media_kind=payload.media_kind,
+        )
+        return {"accepted": True, "mode": "qr_test"}
+
+    inbound = InboundMessage(
+        external_message_id=payload.external_message_id,
+        external_chat_id=payload.remote_jid,
+        trusted_sender_jid=payload.trusted_sender_jid,
+        message_timestamp=payload.message_timestamp,
+        is_historical=payload.is_historical,
+        sender_name=payload.sender_name,
+        text=payload.text,
+        media_kind=payload.media_kind,
+        media_mime=payload.media_mime,
+        media_filename=payload.media_filename,
+    )
+    # Avoid even decoding media for a rejected stationery sender.  The shared
+    # pipeline repeats this check so all future callers remain protected.
+    if stationery_inbound_is_rejected(db, channel, inbound):
+        return {"accepted": False, "mode": "stationery_unauthorized"}
+
     if payload.media_base64:
         try:
-            media_bytes = base64.b64decode(payload.media_base64)
+            inbound.media_bytes = base64.b64decode(payload.media_base64)
         except (binascii.Error, ValueError):
-            media_bytes = None
+            inbound.media_bytes = None
     result = await process_inbound(
         db,
         channel,
-        InboundMessage(
-            external_message_id=payload.external_message_id,
-            external_chat_id=payload.remote_jid,
-            trusted_sender_jid=payload.trusted_sender_jid,
-            message_timestamp=payload.message_timestamp,
-            is_historical=payload.is_historical,
-            sender_name=payload.sender_name,
-            text=payload.text,
-            media_kind=payload.media_kind,
-            media_bytes=media_bytes,
-            media_mime=payload.media_mime,
-        ),
+        inbound,
         conversation_channel="whatsapp",
         channel_fk_field="whatsapp_channel_id",
         activation_channel="whatsapp_qr",
+        stationery_document_adapter=QrWhatsAppDocumentAdapter(channel.id),
     )
     return asdict(result)
 

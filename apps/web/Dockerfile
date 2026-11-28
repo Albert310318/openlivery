@@ -15,7 +15,8 @@ ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY . .
-RUN npm run lint && npm run build
+RUN npm run lint
+RUN npm run build
 
 FROM node:22.18.0-bookworm-slim AS runner
 

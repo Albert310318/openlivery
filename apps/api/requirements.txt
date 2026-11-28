@@ -4,11 +4,15 @@ sqlalchemy==2.0.43
 alembic==1.16.5
 psycopg[binary]==3.2.9
 pydantic-settings==2.10.1
+# mcp 1.16 imports an internal helper removed by pydantic 2.14.
+# Keep the version already verified by the healthy local API image.
+pydantic==2.13.4
 python-multipart==0.0.20
 PyJWT==2.10.1
 bcrypt==4.3.0
 cryptography==45.0.6
 pypdf==6.0.0
+openpyxl==3.1.5
 httpx==0.28.1
 mcp==1.16.0
 dnspython==2.7.0

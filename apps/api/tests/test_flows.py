@@ -476,7 +476,7 @@ def test_media_message_uses_image_capability(global_admin_client: TestClient, mo
     monkeypatch.setattr(conversations_router, "run_completion", fake_completion)
     sent = client.post(
         f"/api/conversations/{conversation['id']}/media",
-        files={"file": ("photo.jpg", b"\xff\xd8fakejpeg", "image/jpeg")},
+        files={"file": ("photo.jpg", b"\xff\xd8\xfffakejpeg", "image/jpeg")},
         data={"caption": "What is this?"},
     )
     assert sent.status_code == 200, sent.text
@@ -501,7 +501,7 @@ def test_media_message_rejected_when_capability_disabled(global_admin_client: Te
     conversation = client.post("/api/conversations", json={"agent_id": agent["id"]}).json()
     rejected = client.post(
         f"/api/conversations/{conversation['id']}/media",
-        files={"file": ("photo.jpg", b"\xff\xd8fakejpeg", "image/jpeg")},
+        files={"file": ("photo.jpg", b"\xff\xd8\xfffakejpeg", "image/jpeg")},
     )
     assert rejected.status_code == 400
     assert "Image recognition is disabled" in rejected.json()["detail"]
@@ -533,7 +533,7 @@ def test_white_label_portal_and_human_takeover(global_admin_client: TestClient):
     )
     assert agency.status_code == 200
     assert agency.json()["slug"] == "prisma-studio"
-    logo = client.post("/api/agency/logo", files={"file": ("logo.png", b"fake-png", "image/png")})
+    logo = client.post("/api/agency/logo", files={"file": ("logo.png", b"\x89PNG\r\n\x1a\nfake", "image/png")})
     assert logo.status_code == 200
     assert logo.json()["logo_url"]
 

@@ -10,10 +10,11 @@ from sqlalchemy.orm import Session, joinedload
 
 from ..config import get_settings
 from ..database import get_db
-from ..deps import get_current_user
+from ..deps import get_current_user, restrict_to_stationery_clients
 from ..models import Agent, AgentQA, Client, KnowledgeDocument, User, WhatsAppChannel
 from ..schemas import AgentCreate, AgentOut, AgentUpdate, DocumentOut, ManualContextRequest, QAPairCreate, QAPairOut
 from ..services.knowledge import embed_document_chunks
+from ..services.file_validation import require_pdf_signature
 
 
 router = APIRouter(prefix="/agents", tags=["Agents"])
@@ -28,6 +29,7 @@ def _agent(db: Session, user: User, agent_id: uuid.UUID) -> Agent:
     )
     if not user.is_vendiq_admin:
         query = query.where(Agent.agency_id == user.agency_id)
+        query = restrict_to_stationery_clients(query, Agent.client_id, user)
         if getattr(user, "restaurant_client_id", None):
             query = query.where(Agent.client_id == user.restaurant_client_id)
     agent = db.scalar(query)
@@ -40,6 +42,7 @@ def _validate_client(db: Session, user: User, client_id: uuid.UUID) -> Client:
     query = select(Client).where(Client.id == client_id)
     if not user.is_vendiq_admin:
         query = query.where(Client.agency_id == user.agency_id)
+        query = restrict_to_stationery_clients(query, Client.id, user)
         if getattr(user, "restaurant_client_id", None):
             query = query.where(Client.id == user.restaurant_client_id)
     client = db.scalar(query)
@@ -57,6 +60,7 @@ def list_agents(db: Session = Depends(get_db), user: User = Depends(get_current_
     )
     if not user.is_vendiq_admin:
         query = query.where(Agent.agency_id == user.agency_id)
+        query = restrict_to_stationery_clients(query, Agent.client_id, user)
         if getattr(user, "restaurant_client_id", None):
             query = query.where(Agent.client_id == user.restaurant_client_id)
     return db.scalars(query).unique().all()
@@ -152,6 +156,7 @@ async def upload_document(
     data = await file.read(MAX_PDF_BYTES + 1)
     if len(data) > MAX_PDF_BYTES:
         raise HTTPException(status_code=413, detail="The PDF exceeds the 20 MB limit")
+    require_pdf_signature(data)
 
     safe_name = re.sub(r"[^\w. -]", "_", Path(original_name).name)[:220] or "document.pdf"
     document = KnowledgeDocument(agent_id=agent.id, filename=safe_name, file_data=data, status="processed")

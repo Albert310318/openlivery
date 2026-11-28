@@ -3,14 +3,19 @@ import hashlib
 import re
 import unicodedata
 from decimal import Decimal, InvalidOperation
+from typing import Literal
 
 from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ...models import Client, Lead, LeadConversation, Message, now_utc
 from ...models_orders import PaymentNotification, RestaurantOrder
 from ...models_restaurant import RestaurantPaymentMethod
+from ...models_stationery import StationeryCatalogVersion
+from ...models_stationery_conversation_drafts import StationeryConversationDraft, StationeryConversationDraftLine
+from ...models_stationery_access import StationeryClientAdmin
 from ...schemas_leads import LeadCaptureInput, LeadToolInput
 from ..leads import (
     LeadCaptureError,
@@ -24,6 +29,9 @@ from ..lead_handoffs import LeadHandoffError, notify_sales_advisor
 from ..restaurant_orders import create_order, resolve_whatsapp_items
 from ..calendar import CalendarError, availability, cancel_appointment, create_appointment, reschedule_appointment
 from ..leads import budget_needs_clarification, notes_need_clarification
+from ..stationery_catalog import DatabaseStationeryCatalogProvider, normalize_search_text
+from ..stationery_quotation import StationeryQuotationEngine
+from ..stationery_vision import ExtractedStationeryLine, Legibility, StationeryListExtraction
 
 
 LEAD_CAPTURE_RULES = (
@@ -93,6 +101,84 @@ LEAD_TOOL_SCHEMA = {
     "required": ["evidence"],
     "additionalProperties": False,
 }
+
+
+class StationeryCatalogLookupLine(BaseModel):
+    """One explicitly supplied line for a read-only preliminary quotation."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    description: str = Field(min_length=1, max_length=500)
+    quantity: int = Field(ge=1, le=100_000)
+    code: str | None = Field(default=None, min_length=1, max_length=180)
+    brand: str | None = Field(default=None, min_length=1, max_length=200)
+    presentation: str | None = Field(default=None, min_length=1, max_length=200)
+    action: Literal["preserve", "select", "add", "modify", "remove", "upsert"] = "upsert"
+
+    @field_validator("code", "brand", "presentation", mode="before")
+    @classmethod
+    def blank_optional_values_are_none(cls, value: object) -> object:
+        """Accept omitted optional catalog hints without weakening required fields."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+
+class StationeryCatalogLookupInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[StationeryCatalogLookupLine] = Field(min_length=1, max_length=100)
+
+
+STATIONERY_CATALOG_TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Items transcribed from the school list. Do not infer missing brand, code, or presentation.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "Literal requested product description."},
+                    "quantity": {"type": "integer", "minimum": 1, "description": "Explicit requested quantity."},
+                    "code": {"type": "string", "description": "Optional literal catalog code."},
+                    "brand": {"type": "string", "description": "Optional literal requested brand."},
+                    "presentation": {"type": "string", "description": "Optional literal requested presentation."},
+                    "action": {"type": "string", "enum": ["preserve", "select", "add", "modify", "remove", "upsert"], "description": "Operation stated by the customer: preserve leaves an existing line intact; select resolves its pending line; add creates only a new line; modify changes its matching line; remove only removes the indicated line. Never convert physical units to commercial quantity."},
+                },
+                "required": ["description", "quantity"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["items"],
+    "additionalProperties": False,
+}
+
+STATIONERY_CATALOG_RULES = (
+    "Flujo de Papelería: para listas escolares usa consultar_catalogo_papeleria antes de dar precios, "
+    "disponibilidad o subtotales. Presenta siempre el resultado como COTIZACIÓN PRELIMINAR. "
+    "Transcribe descripciones comunes de los útiles y su cantidad; los códigos internos no se solicitan ni "
+    "son necesarios. Marca y presentación sólo se incluyen cuando la lista las indica. Reconoce 1 docena=12 "
+    "unidades y 1 gruesa=144 unidades; conserva la cantidad y presentación escritas (incluidas 1/2 y 1/4 de "
+    "gruesa) y comunica su equivalente en unidades. "
+    "Sólo menciona productos, marcas, presentaciones y precios devueltos por la herramienta. "
+    "Distingue el producto solicitado de alternativas del catálogo. No inventes otras equivalencias ni sustituyas "
+    "automáticamente un candidato ambiguo; pide la aclaración necesaria y no lo sumes. "
+    "Si la herramienta devuelve quote_ready=true, todos los productos, cantidades y presentaciones están "
+    "identificados inequívocamente: entrega de inmediato la COTIZACIÓN PRELIMINAR con sus subtotales y total. "
+    "No pidas una confirmación de productos, ni vuelvas a consultar o seleccionar esas líneas. Conserva en el "
+    "contexto de la conversación los productos y presentaciones ya confirmados; sólo pide una aclaración cuando "
+    "una línea nueva no identifique inequívocamente el producto. "
+    "Para una modificación llama la herramienta sólo con las líneas afectadas: preserve conserva sin recalcular; "
+    "select resuelve y reemplaza la línea pendiente; add agrega solamente una línea nueva; modify actualiza su "
+    "línea correspondiente; remove únicamente retira la indicada. upsert existe solo por compatibilidad. "
+    "No crees prospectos, pedidos, cotizaciones definitivas, PDFs ni envíos desde este flujo. "
+    "La revisión y CONFIRMO de la vendedora autorizada se realizan únicamente por el flujo de WhatsApp."
+)
 
 SALES_ADVISOR_TOOL_SCHEMA = {
     "type": "object",
@@ -530,7 +616,574 @@ def pending_restaurant_payment_message(
     return " ".join(lines)
 
 
+def _stationery_original_text(item: StationeryCatalogLookupLine) -> str:
+    """Keep the model's literal request separate from catalog-selected values."""
+
+    quantity = str(item.quantity)
+    if item.presentation:
+        quantity = f"{quantity} {item.presentation}"
+    parts = [quantity, item.description or item.code or "Artículo sin descripción"]
+    if item.brand:
+        parts.append(item.brand)
+    return " · ".join(parts)
+
+
+def _stationery_same_family(left: str, right: str) -> bool:
+    """Conservative family comparison used only to replace a pending row."""
+    left_tokens = normalize_search_text(left).split()
+    right_tokens = normalize_search_text(right).split()
+    return any(a[:6] == b[:6] for a in left_tokens for b in right_tokens if len(a) >= 6 and len(b) >= 6)
+
+
+def _stationery_turn_count(text: str, presentation: str | None, fallback: int) -> int:
+    """Keep commercial package count written by the user, never an LLM unit conversion."""
+    normalized = normalize_search_text(text)
+    requested = normalize_search_text(presentation or "")
+    if "docena" in requested:
+        # A correction turn normally mentions both the previous and desired
+        # quantity ("de 2 docenas a 5 docenas").  When recovery from a
+        # physical provider count is necessary, the final stated commercial
+        # quantity is the requested replacement, not the historical value.
+        matches = re.findall(r"\b(\d+)\s+docenas?\b", normalized)
+        if matches:
+            return int(matches[-1])
+    if any(word in requested for word in ("caja", "cajita", "paquete", "pack", "conjunto", "cjt")):
+        # Providers occasionally abbreviate "una cajita de 30" to
+        # ``presentation: cajita``.  The literal user turn still contains
+        # the commercial count and must remain the source of truth.
+        pattern = r"\b(\d+|un|una)\s+(?:caja|cajita|paquete|pack|conjunto|cjt)(?:s)?\s+de\s+\d+\b"
+        match = re.search(pattern, normalized)
+        if match:
+            return 1 if match.group(1) in {"un", "una"} else int(match.group(1))
+    return fallback
+
+
+def _stationery_canonical_item(
+    db: Session, client_id, item: StationeryCatalogLookupLine, turn_text: str | None,
+) -> StationeryCatalogLookupLine:
+    """Map explicit natural-language presentation to one literal catalog option."""
+    if not item.code:
+        return item
+    product = DatabaseStationeryCatalogProvider(db).get_by_code(client_id, item.code)
+    if product is None:
+        return item
+    if not item.presentation:
+        # The provider may send the physical equivalent (60) while omitting
+        # the customer's literal "5 docenas".  The current user turn is the
+        # authoritative commercial request, never the provider conversion.
+        if "docena" in normalize_search_text(turn_text or ""):
+            matches = [row for row in product.presentations if row.physical_quantity == 12 or row.quantity == 12]
+            if len(matches) == 1:
+                return item.model_copy(update={
+                    "presentation": matches[0].label,
+                    "quantity": _stationery_turn_count(turn_text or "", "docena", item.quantity),
+                })
+        return item
+    wanted = normalize_search_text(item.presentation)
+    matches = [row for row in product.presentations if normalize_search_text(row.label) == wanted]
+    # Catalog labels are compact commercial abbreviations (DOC/GSA) whereas
+    # the customer normally says "docena".  Normalize that explicit synonym
+    # before building the durable line identity used by CONSERVAR.
+    if not matches and "docena" in wanted:
+        matches = [row for row in product.presentations if row.physical_quantity == 12 or row.quantity == 12]
+    amount = re.search(r"\b(\d+)\b", wanted)
+    if amount is None and any(word in wanted for word in ("caja", "cajita", "paquete", "pack", "conjunto", "cjt")):
+        # Keep a package's physical size tied to the customer's exact turn,
+        # rather than the model's shortened presentation label.
+        amount = re.search(r"\b(?:caja|cajita|paquete|pack|conjunto|cjt)(?:s)?\s+de\s+(\d+)\b", normalize_search_text(turn_text or ""))
+    if not matches and amount:
+        number = int(amount.group(1))
+        matches = [row for row in product.presentations if row.physical_quantity == number or row.quantity == number]
+    # Evaluate an explicit package size before the word "unidades":
+    # "cajita de 30 unidades" is a package, not 30 loose units.
+    if not matches and any(word in wanted for word in ("unidad", "suelta", "uni")):
+        matches = [row for row in product.presentations if row.physical_quantity == 1 or row.quantity == 1]
+    if len(matches) != 1:
+        return item
+    is_package_request = any(word in wanted for word in ("caja", "cajita", "paquete", "pack", "conjunto", "cjt"))
+    return item.model_copy(update={
+        "presentation": matches[0].label,
+        # A provider that explicitly sends a commercial presentation and a
+        # commercial count (5 + "docenas") is already structured.  Do not
+        # re-parse the whole conversational sentence, which may also contain
+        # the old quantity ("cambia 2 docenas por 5").  The turn text is used
+        # only when the presentation/count itself was omitted or physical.
+        # Package tool arguments often carry their physical size (30) while
+        # the customer says "una cajita de 30".  Unlike DOC, the package
+        # count is consequently recovered from that literal package phrase.
+        "quantity": _stationery_turn_count(turn_text or "", item.presentation, item.quantity)
+        if is_package_request else item.quantity,
+    })
+
+
+def _stationery_item_is_in_current_turn(item: StationeryCatalogLookupLine, turn_text: str) -> bool:
+    """Do not let a model replay historical quote lines as a new operation."""
+    text = normalize_search_text(turn_text)
+    if not text:
+        return True
+    if item.code:
+        code = normalize_search_text(item.code)
+        code_forms = {code, code.replace("-", " "), code.replace(" ", "-")}
+        compact_text = re.sub(r"[^a-z0-9]", "", text)
+        compact_code = re.sub(r"[^a-z0-9]", "", code)
+        if any(form and form in text for form in code_forms) or (compact_code and compact_code in compact_text):
+            return True
+    meaningful = [token for token in normalize_search_text(item.description).split() if len(token) >= 5]
+    return len(set(meaningful) & set(text.split())) >= min(2, len(meaningful))
+
+
+def _stationery_rejection_for_item(
+    db: Session, client_id, item: StationeryCatalogLookupLine,
+) -> str | None:
+    """Reject unavailable/missing literal presentations without changing the draft."""
+    if not item.code:
+        return None
+    product = DatabaseStationeryCatalogProvider(db).get_by_code(client_id, item.code)
+    if product is None:
+        return None
+    if not product.is_available:
+        return f"{item.code}: no está disponible (SIN STOCK) y no se incorporó a la cotización."
+    if not item.presentation:
+        return None
+    wanted = normalize_search_text(item.presentation)
+    labels = {normalize_search_text(row.label) for row in product.presentations if row.catalog_status == "VALIDADO"}
+    if wanted in labels:
+        return None
+    # Canonical package/unit aliases are handled before this guard.  Anything
+    # still unmatched is an explicit presentation that the catalog does not sell.
+    if any(word in wanted for word in ("unidad", "suelta", "uni", "caja", "cajita", "paquete", "pack", "docena")):
+        available = ", ".join(row.label for row in product.presentations if row.catalog_status == "VALIDADO")
+        return f"{item.code}: la presentación solicitada no está registrada; se vende únicamente en {available}."
+    return None
+
+
+def _stationery_line_out(line) -> dict:
+    candidates = [
+        {
+            "code": candidate.code,
+            "description": candidate.description,
+            "brand": candidate.brand,
+            "available": candidate.is_available,
+            "catalog_version": candidate.catalog_version,
+            "match_type": candidate.match_type,
+            "presentations": [
+                ({
+                    "label": presentation.label,
+                    "units": presentation.units_per_presentation,
+                    "price_per_presentation": str(presentation.price),
+                } | ({
+                    "commercial_units": presentation.commercial_quantity,
+                    "physical_units": presentation.physical_units,
+                    "catalog_status": presentation.catalog_status,
+                    "content_kind": "same_article_units" if presentation.physical_units is not None else "requires_review",
+                } if presentation.physical_units is not None or presentation.catalog_status != "VALIDADO" or presentation.commercial_quantity != presentation.units_per_presentation else {}))
+                for presentation in candidate.presentations
+            ],
+        }
+        for candidate in line.candidates
+    ]
+    selected = None
+    if line.selected_code:
+        selected = {
+            "code": line.selected_code,
+            "description": line.selected_description,
+            "brand": line.selected_brand,
+            "presentation": line.selected_presentation,
+            "presentation_units": line.presentation_quantity,
+            "available": line.availability_source == "S",
+            "price_per_presentation": str(line.unit_price) if line.unit_price is not None else None,
+            "unit_price": (
+                str(line.unit_price)
+                if line.unit_price is not None and line.presentation_quantity == 1
+                else None
+            ),
+            "presentation_breakdown": [
+                {
+                    "presentation": selection.presentation.label,
+                    "units_per_presentation": selection.presentation.units_per_presentation,
+                    "commercial_units_per_presentation": selection.presentation.commercial_quantity,
+                    "physical_units": selection.presentation.physical_units,
+                    "commercial_quantity": selection.count,
+                    "price_per_presentation": str(selection.presentation.price),
+                    "catalog_status": selection.presentation.catalog_status,
+                }
+                for selection in line.selected_presentations
+            ],
+        }
+    presentation_suggestion = None
+    if line.suggested_presentation is not None:
+        presentation_suggestion = {
+            "requested_units": line.requested_units,
+            "offered_units": line.suggested_quantity,
+            "presentation": line.suggested_presentation.label,
+            "presentation_count": line.suggested_presentation_count,
+            "units_per_presentation": line.suggested_presentation.units_per_presentation,
+            "price_per_presentation": str(line.suggested_presentation.price),
+            "requires_confirmation": True,
+        }
+    return {
+        "line_number": line.line_number,
+        "original_text": line.original_text,
+        "requested": {
+            "description": line.original_description,
+            "quantity": line.quantity,
+            "unit_equivalent": line.requested_units,
+            "code": line.original_code,
+            "brand": line.original_brand,
+            "presentation": line.original_presentation,
+        },
+        "status": str(line.review_status),
+        "match_type": "exact_match" if line.included_in_total else "pending_selection",
+        "selected": selected,
+        "presentation_suggestion": presentation_suggestion,
+        "candidates": candidates,
+        "subtotal": str(line.subtotal) if line.included_in_total else None,
+        "included_in_total": line.included_in_total,
+        "observations": list(line.notes),
+    }
+
+
+def _consult_stationery_catalog(
+    db: Session, context: LeadContext, args: dict
+) -> dict:
+    """Update one tenant conversation's server-validated preliminary draft."""
+
+    validate_lead_context(db, context)
+    client = db.scalar(select(Client).where(
+        Client.id == context.client_id,
+        Client.agency_id == context.agency_id,
+    ))
+    is_stationery_client = client is not None and db.scalar(select(StationeryClientAdmin.client_id).where(
+        StationeryClientAdmin.client_id == context.client_id,
+    )) is not None
+    if not is_stationery_client:
+        raise ValueError("The stationery catalog tool is unavailable for this conversation")
+    active_version = db.scalar(select(StationeryCatalogVersion).where(
+        StationeryCatalogVersion.client_id == context.client_id,
+        StationeryCatalogVersion.status == "active",
+    ))
+    if active_version is None:
+        raise ValueError("No active stationery catalog is available")
+    payload = StationeryCatalogLookupInput.model_validate(args)
+    # The model can interpret the latest request, but it is never the source
+    # of the complete quote.  Merge that request with the durable server draft
+    # for this exact tenant conversation before catalog validation.
+    draft_record = db.scalar(select(StationeryConversationDraft).where(
+        StationeryConversationDraft.client_id == context.client_id,
+        StationeryConversationDraft.conversation_id == context.conversation_id,
+    ))
+    existing: list[StationeryCatalogLookupLine] = []
+    if draft_record is not None:
+        for stored in draft_record.lines:
+            if stored.review_status == "removed":
+                continue
+            existing.append(StationeryCatalogLookupLine(
+                description=stored.requested_description,
+                quantity=stored.commercial_quantity,
+                # A first turn may match by description and therefore have no
+                # requested code.  Preserve the server-selected SKU so later
+                # CONSERVAR/MODIFICAR operations address the same durable row.
+                code=stored.requested_code or stored.selected_code,
+                brand=stored.requested_brand,
+                # Use the catalog presentation once a row is resolved.  A
+                # first-turn description match may have no literal requested
+                # presentation (for example 24 pencils resolved as 2 DOC),
+                # but a later CONSERVAR must still identify that exact row.
+                presentation=stored.requested_presentation or stored.selected_presentation,
+            ))
+
+    # Structured durable-state update for providers that serialize a DOC
+    # modification as its physical equivalent (for example 60).  It occurs
+    # before any tool-call filtering, is restricted to an existing SKU/DOC
+    # line and requires an exact 12-unit multiple, so it cannot create or
+    # reprice a line.
+    for requested in payload.items:
+        if requested.action != "modify" or not requested.code or requested.presentation:
+            continue
+        for index, stored in enumerate(existing):
+            if stored.code != requested.code or normalize_search_text(stored.presentation or "") != "doc":
+                continue
+            if requested.quantity % 12 == 0:
+                existing[index] = stored.model_copy(update={"quantity": requested.quantity // 12, "presentation": "DOC"})
+
+    def identity(item: StationeryCatalogLookupLine) -> tuple[str, str, str]:
+        # A literal code is authoritative.  The presentation distinguishes
+        # real simultaneous requests such as a box and individual units.
+        key = (item.code or item.description).casefold().strip()
+        return (key, (item.presentation or "").casefold().strip(), "" if item.code else (item.brand or "").casefold().strip())
+
+    turn_text = context.current_user_text or ""
+    # The literal user turn is authoritative for commercial quantities.  When
+    # a provider reduces "5 docenas de SKU" to ``quantity: 60`` without a
+    # presentation, normalize the existing DOC row first.  This is generic
+    # to any SKU with exactly one validated 12-unit presentation and cannot
+    # add a product or derive a price.
+    turn_for_match = normalize_search_text(turn_text)
+    if "cambia" in turn_for_match or "modifica" in turn_for_match:
+        for index, stored in enumerate(existing):
+            if not stored.code:
+                continue
+            code_position = turn_text.upper().find(stored.code.upper())
+            if code_position < 0:
+                continue
+            counts = re.findall(r"\b(\d+)\s+docenas?\b", turn_text[:code_position], re.IGNORECASE)
+            if not counts:
+                continue
+            product = DatabaseStationeryCatalogProvider(db).get_by_code(context.client_id, stored.code)
+            doc_rows = [row for row in product.presentations if row.catalog_status == "VALIDADO" and (row.quantity == 12 or row.physical_quantity == 12)] if product else []
+            if len(doc_rows) == 1:
+                existing[index] = stored.model_copy(update={"presentation": doc_rows[0].label, "quantity": int(counts[-1])})
+    incoming_rows = [
+        _stationery_canonical_item(db, context.client_id, item, turn_text)
+        for item in payload.items
+    ]
+    # Provider arguments can carry physical units for an existing commercial
+    # row.  Resolve only the unambiguous case from durable state: one DOC row,
+    # exact multiple of 12, and no registered unit-sale presentation.  This
+    # updates that row; it never introduces a presentation the catalog lacks.
+    normalized_rows: list[StationeryCatalogLookupLine] = []
+    for item in incoming_rows:
+        if item.action == "modify" and item.code and not item.presentation:
+            matching_rows = [row for row in existing if row.code == item.code and normalize_search_text(row.presentation or "") == "doc"]
+            product = DatabaseStationeryCatalogProvider(db).get_by_code(context.client_id, item.code)
+            doc_rows = [row for row in product.presentations if row.catalog_status == "VALIDADO" and (row.quantity == 12 or row.physical_quantity == 12)] if product else []
+            unit_rows = [row for row in product.presentations if row.catalog_status == "VALIDADO" and (row.quantity == 1 or row.physical_quantity == 1)] if product else []
+            if len(matching_rows) == 1 and len(doc_rows) == 1 and not unit_rows and item.quantity % 12 == 0:
+                item = item.model_copy(update={"presentation": doc_rows[0].label, "quantity": item.quantity // 12})
+        normalized_rows.append(item)
+    incoming_rows = normalized_rows
+    # If the model omitted a literal SKU that appears once in this user turn,
+    # recover only that explicit identifier; never search conversation history.
+    turn_codes = list(dict.fromkeys(re.findall(r"\b[A-Z]{2,16}-\d{1,12}\b", turn_text.upper())))
+    # Infer an omitted code only for a single requested line.  In a multi-line
+    # turn, assigning the one visible SKU to an uncoded neighbour would be an
+    # unauthorized product selection.
+    if len(turn_codes) == 1 and len(incoming_rows) == 1:
+        incoming_rows = [
+            item.model_copy(update={"code": turn_codes[0]}) if not item.code else item
+            for item in incoming_rows
+        ]
+    rejected_requests: list[str] = []
+    accepted_rows: list[StationeryCatalogLookupLine] = []
+    for item in incoming_rows:
+        # ADD/MODIFY/SELECT must be grounded in this turn.  PRESERVE and
+        # REMOVE are allowed to refer to an existing durable row only.
+        # A directed MODIFICAR is safe when it targets a durable SKU: it can
+        # only replace that existing line and never create a new one.  This
+        # avoids losing a valid SKU because provider/token normalizers render
+        # its hyphen differently from the literal user message.
+        # A coded modification is resolved exclusively against ``existing``
+        # below; it cannot create a product because unmatched MODIFY entries
+        # are discarded after merging.  Do not discard it due to provider
+        # punctuation/tokenization of an otherwise explicit SKU.
+        coded_modify = item.action == "modify" and bool(item.code)
+        if item.action not in {"preserve", "remove"} and not coded_modify and not _stationery_item_is_in_current_turn(item, turn_text):
+            continue
+        rejection = _stationery_rejection_for_item(db, context.client_id, item)
+        if rejection is not None:
+            rejected_requests.append(rejection)
+            continue
+        accepted_rows.append(item)
+    incoming_rows = accepted_rows
+    incoming = {identity(item): item for item in incoming_rows}
+    # Apply every directed modification to the durable row before generic
+    # merge handling.  The identity is SKU + canonical commercial
+    # presentation, so a 60-unit provider argument normalized from an
+    # explicit "5 docenas" replaces 5 DOC, never adds another line.
+    consumed_modifications: set[tuple[str, str, str]] = set()
+    for position, stored in enumerate(existing):
+        matching = [
+            candidate for candidate in incoming_rows
+            if candidate.action == "modify" and candidate.code and candidate.code == stored.code
+            and identity(candidate)[1] == identity(stored)[1]
+        ]
+        if len(matching) == 1:
+            existing[position] = matching[0]
+            consumed_modifications.add(identity(matching[0]))
+    for key in consumed_modifications:
+        incoming.pop(key, None)
+    turn_normalized = normalize_search_text(turn_text)
+    selected_codes = {
+        item.code for item in incoming_rows
+        if item.code and (
+            item.action == "select"
+            or ("seleccion" in turn_normalized and normalize_search_text(item.code) in turn_normalized)
+        )
+    }
+    # Preserve is deliberately line-scoped, never code-scoped: a shopper can
+    # keep one BOR-201 presentation while adding another presentation of that
+    # same product in a later tool call.  This also prevents a provider that
+    # emits separate calls for CJT and UNI from losing the second line.
+    preserved_identities = {
+        identity(item) for item in incoming_rows if item.action == "preserve"
+    }
+    merged: list[StationeryCatalogLookupLine] = []
+    for item in existing:
+        # CONSERVAR is an explicit server-side instruction: values already
+        # stored in the draft cannot be reinterpreted from a provider's tool
+        # arguments (e.g. 2 DOC becoming 24 DOC).
+        if identity(item) in preserved_identities:
+            merged.append(item)
+            incoming.pop(identity(item), None)
+            continue
+        # SELECCIONAR replaces the corresponding unresolved line, rather than
+        # appending a second SKU next to it.
+        if not item.code and selected_codes and any(
+            _stationery_same_family(item.description, candidate.description)
+            for candidate in incoming_rows if candidate.code in selected_codes
+        ):
+            continue
+        replacement = incoming.pop(identity(item), None)
+        if replacement is None and item.code:
+            # A provider may omit or paraphrase a presentation while the
+            # server has already canonicalized the commercial row.  A MODIFY
+            # may target that row only when there is exactly one compatible
+            # durable line for this SKU; otherwise leave the draft intact.
+            compatible = [
+                (key, candidate) for key, candidate in incoming.items()
+                if candidate.action == "modify" and candidate.code == item.code
+            ]
+            if len(compatible) == 1:
+                key, replacement = compatible[0]
+                incoming.pop(key)
+        if replacement is None:
+            merged.append(item)
+        elif replacement.action not in {"remove", "preserve"}:
+            merged.append(replacement)
+    # A removal cannot create a new product.  Every other explicit operation
+    # is a server-validated add/update to this conversation's draft.
+    # MODIFY is never an implicit add.  Only ADD/SELECT/legacy UPSERT may
+    # append a line that did not match the durable draft.
+    merged.extend(item for item in incoming.values() if item.action not in {"remove", "preserve", "modify"})
+    # Final structured safeguard: apply a physical-unit MODIFY to its durable
+    # commercial DOC line.  At this point ``merged`` is the only input to
+    # pricing, so the change is atomic and cannot coexist with a duplicate.
+    for requested in payload.items:
+        if requested.action != "modify" or not requested.code or requested.presentation or requested.quantity % 12:
+            continue
+        for index, row in enumerate(merged):
+            if row.code == requested.code and normalize_search_text(row.presentation or "") == "doc":
+                merged[index] = row.model_copy(update={"quantity": requested.quantity // 12, "presentation": "DOC"})
+    extraction = StationeryListExtraction(
+        lines=[
+            ExtractedStationeryLine(
+                line_number=index,
+                original_text=_stationery_original_text(item),
+                quantity=item.quantity,
+                description=item.description,
+                brand=item.brand,
+                presentation=item.presentation,
+                code_hint=item.code,
+                legibility=Legibility.READABLE,
+                needs_review=False,
+            )
+            for index, item in enumerate(merged, start=1)
+        ],
+        partially_legible=False,
+    )
+    draft = StationeryQuotationEngine(DatabaseStationeryCatalogProvider(db)).create_draft(
+        context.client_id,
+        extraction,
+    )
+    if draft_record is None:
+        draft_record = StationeryConversationDraft(
+            client_id=context.client_id,
+            conversation_id=context.conversation_id,
+            catalog_version_id=active_version.id,
+        )
+        db.add(draft_record)
+        db.flush()
+    # Apply server-calculated operations to durable rows.  Removed rows remain
+    # as tombstones so a later partial/historical provider call cannot revive
+    # them; only an explicit ADD can create a fresh row.
+    draft_record.catalog_version_id = active_version.id
+    draft_record.total = draft.total
+    def record_key(record):
+        code = (record.selected_code or record.requested_code or "").casefold()
+        # Pending/unmatched lines have no SKU; they still need an independent
+        # durable identity and must never collapse into one another.
+        return (code or (record.requested_description or "").casefold(), (record.selected_presentation or record.requested_presentation or "").casefold())
+    records = {record_key(record): record for record in draft_record.lines}
+    removed_keys = {identity(item)[:2] for item in incoming_rows if item.action == "remove"}
+    for key in removed_keys:
+        record = records.get(key)
+        if record is not None:
+            record.review_status = "removed"; record.included_in_total = False; record.subtotal = Decimal("0")
+    next_number = max((record.line_number for record in draft_record.lines), default=0) + 1
+    for line in draft.lines:
+        # The engine may resolve a physical quantity without an explicit
+        # presentation (24 pencils -> 2 DOC).  Persist that resolved single
+        # commercial presentation/count for later CONSERVAR so the next turn
+        # does not replay 24 as 24 docenas.  Multi-presentation plans remain
+        # expressed by their literal original request and are recalculated.
+        single_selection = line.selected_presentations[0] if len(line.selected_presentations) == 1 else None
+        key = ((line.selected_code or line.original_code or line.original_description or "").casefold(), (line.selected_presentation or line.original_presentation or "").casefold())
+        record = records.get(key)
+        if record is None:
+            record = StationeryConversationDraftLine(client_id=context.client_id, draft_id=draft_record.id, line_number=next_number, physical_quantity=1, commercial_quantity=1, requested_description="")
+            next_number += 1; draft_record.lines.append(record); records[key] = record
+        record.physical_quantity=line.requested_units
+        record.commercial_quantity=single_selection.count if single_selection is not None else line.quantity
+        record.requested_presentation=line.original_presentation or (single_selection.presentation.label if single_selection else None)
+        record.requested_code=line.original_code
+        record.requested_description=line.original_description or ""
+        record.requested_brand=line.original_brand
+        record.selected_code=line.selected_code
+        record.selected_presentation=line.selected_presentation
+        record.presentation_units=line.presentation_quantity
+        record.price_per_presentation=line.unit_price
+        record.subtotal=line.subtotal
+        record.review_status=str(line.review_status)
+        record.included_in_total=line.included_in_total
+        """legacy constructor retained below for patch context"""
+        '''draft_record.lines.append(StationeryConversationDraftLine(
+            client_id=context.client_id,
+            line_number=line.line_number,
+            physical_quantity=line.requested_units,
+            commercial_quantity=single_selection.count if single_selection is not None else line.quantity,
+            requested_presentation=line.original_presentation or (single_selection.presentation.label if single_selection else None),
+            requested_code=line.original_code,
+            requested_description=line.original_description or "",
+            requested_brand=line.original_brand,
+            selected_code=line.selected_code,
+            selected_presentation=line.selected_presentation,
+            presentation_units=line.presentation_quantity,
+            price_per_presentation=line.unit_price,
+            subtotal=line.subtotal,
+            review_status=str(line.review_status),
+            included_in_total=line.included_in_total,
+        ))'''
+    db.flush()
+    unresolved = [line.line_number for line in draft.lines if not line.included_in_total]
+    return {
+        "ok": True,
+        "kind": "preliminary_stationery_quote",
+        "catalog_version": active_version.version_number,
+        "lines": [_stationery_line_out(line) for line in draft.lines],
+        "total": str(draft.total),
+        "unresolved_line_numbers": unresolved,
+        # This is a server-calculated transition, not an instruction for the
+        # model to infer.  It lets the conversation render a quote immediately
+        # once every literal product/presentation selection is resolved.
+        "quote_ready": not unresolved,
+        "requires_seller_review": True,
+        "rejected_requests": rejected_requests,
+        "persistent_record_created": True,
+    }
+
+
 async def execute_internal_tool(db: Session, name: str, args: dict, context: LeadContext) -> tuple[str, bool]:
+    if name == "consultar_catalogo_papeleria":
+        try:
+            if not isinstance(args, dict):
+                raise ValueError("Invalid stationery catalog arguments")
+            return json.dumps(
+                _consult_stationery_catalog(db, context, args),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ), False
+        except (ValidationError, LeadCaptureError, ValueError) as exc:
+            return f"Error: {exc}", True
     if name == "create_restaurant_order":
         try:
             # Playground and WhatsApp both use the same tenant-scoped conversation

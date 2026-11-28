@@ -9,7 +9,7 @@ import pino from "pino";
 import QRCode from "qrcode";
 import { backend, setStatus } from "./api.js";
 import { createDatabaseAuth } from "./auth.js";
-import { directIncomingForUpsert, incomingMedia, incomingText, isDirectIncoming, normalizePhoneJid, trustedPhoneJid } from "./messages.js";
+import { directIncomingForUpsert, incomingMedia, incomingTestReceiptKind, incomingText, isDirectIncoming, normalizePhoneJid, trustedPhoneJid } from "./messages.js";
 
 // Skip forwarding media larger than this; the backend also caps at 20 MB.
 const MAX_MEDIA_BYTES = 18 * 1024 * 1024;
@@ -19,12 +19,14 @@ type ChannelConfig = {
   client_id: string;
   agent_id: string;
   enabled: boolean;
+  test_mode_enabled: boolean;
   auth_state: unknown | null;
 };
 
 type ChannelRuntime = {
   socket: WASocket;
   stopRequested: boolean;
+  testModeEnabled: boolean;
   reconnectTimer?: NodeJS.Timeout;
 };
 
@@ -39,8 +41,44 @@ type InboundResult = {
   welcome_flyer_caption?: string | null;
 };
 
+const PAPELERIA_MV_CLIENT_ID = "f9bdf51d-f854-4c40-babd-4accd0e705f5";
+const PAPELERIA_MV_AGENT_ID = "c24ea64c-18d9-4d19-9bc3-5c54b82a3d45";
+
 const logger = pino({ level: process.env.WHATSAPP_LOG_LEVEL || "silent" });
 const runtimes = new Map<string, ChannelRuntime>();
+
+/**
+ * The API is the authorization authority for every bridge connection.  In
+ * particular, Papeleria MV must never obtain a QR socket from stale session
+ * restoration, a direct bridge call, or a reconnect unless its narrow test
+ * gate is explicitly active for the authorized agent.
+ */
+export function assertChannelMayOpen(channelId: string, value: unknown): asserts value is ChannelConfig {
+  if (!value || typeof value !== "object") {
+    throw new Error("Channel configuration is incomplete");
+  }
+  const config = value as Partial<ChannelConfig>;
+  if (config.id !== channelId || typeof config.client_id !== "string" || !config.client_id) {
+    throw new Error("Channel configuration is incomplete");
+  }
+  if (config.enabled !== true) {
+    throw new Error("The channel is disabled");
+  }
+  if (config.client_id !== PAPELERIA_MV_CLIENT_ID) return;
+
+  // No truthy/default fallback is allowed here.  Missing authorization data
+  // is indistinguishable from an unsafe configuration and therefore fails
+  // closed before createDatabaseAuth or makeWASocket can run.
+  if (typeof config.agent_id !== "string" || !config.agent_id || typeof config.test_mode_enabled !== "boolean") {
+    throw new Error("Papeleria MV QR test authorization is incomplete");
+  }
+  if (config.agent_id !== PAPELERIA_MV_AGENT_ID) {
+    throw new Error("Papeleria MV QR test mode requires the authorized agent");
+  }
+  if (config.test_mode_enabled !== true) {
+    throw new Error("Papeleria MV QR test mode must be active before connecting");
+  }
+}
 
 function errorCode(error: unknown): number | undefined {
   return (error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
@@ -94,12 +132,34 @@ function messageTimestampIso(message: WAMessage): string | null {
   return Number.isNaN(timestamp.getTime()) ? null : timestamp.toISOString();
 }
 
-async function processIncoming(channelId: string, socket: WASocket, message: WAMessage): Promise<void> {
+async function processIncoming(channelId: string, socket: WASocket, message: WAMessage, testModeEnabled: boolean): Promise<void> {
   if (!isDirectIncoming(message)) return;
-  const text = incomingText(message);
-  const media = incomingMedia(message);
   const remoteJid = message.key.remoteJid;
   const externalMessageId = message.key.id;
+  if (!remoteJid || !externalMessageId) return;
+
+  // This branch is intentionally before extracting text/captions, resolving a
+  // sender, downloading media, or invoking normal inbound automation.
+  if (testModeEnabled) {
+    const kind = incomingTestReceiptKind(message);
+    if (!kind) return;
+    const result = await backend<InboundResult>(`/channels/${channelId}/inbound`, {
+      method: "POST",
+      body: JSON.stringify({
+        external_message_id: externalMessageId,
+        remote_jid: remoteJid,
+        text: "",
+        media_kind: kind === "image" ? "image" : undefined,
+      }),
+    });
+    // Defence in depth: no backend response can make this runtime transmit a
+    // reply or flyer while its connection was opened in QR test mode.
+    console.info(`[WhatsApp ${channelId}] QR test receipt accepted=${result.accepted}`);
+    return;
+  }
+
+  const text = incomingText(message);
+  const media = incomingMedia(message);
   if ((!text && !media) || !remoteJid || !externalMessageId) return;
 
   const body: Record<string, unknown> = {
@@ -197,8 +257,8 @@ async function processIncoming(channelId: string, socket: WASocket, message: WAM
 export async function connectChannel(channelId: string): Promise<void> {
   const current = runtimes.get(channelId);
   if (current && !current.stopRequested) return;
-  const config = await backend<ChannelConfig>(`/channels/${channelId}`);
-  if (!config.enabled) throw new Error("The channel is disabled");
+  const config = await backend<unknown>(`/channels/${channelId}`);
+  assertChannelMayOpen(channelId, config);
   await setStatus(channelId, config.auth_state ? "reconnecting" : "connecting");
 
   const { state, persist } = createDatabaseAuth(channelId, config.auth_state || undefined);
@@ -211,7 +271,7 @@ export async function connectChannel(channelId: string): Promise<void> {
     markOnlineOnConnect: false,
     generateHighQualityLinkPreview: false,
   });
-  const runtime: ChannelRuntime = { socket, stopRequested: false };
+  const runtime: ChannelRuntime = { socket, stopRequested: false, testModeEnabled: config.test_mode_enabled === true };
   runtimes.set(channelId, runtime);
 
   socket.ev.on("creds.update", async (update) => {
@@ -227,7 +287,7 @@ export async function connectChannel(channelId: string): Promise<void> {
     );
     for (const message of incoming) {
       try {
-        await processIncoming(channelId, socket, message);
+        await processIncoming(channelId, socket, message, runtime.testModeEnabled);
       } catch (error) {
         const detail = `Could not process an incoming message: ${(error as Error).message}`;
         console.error(`[WhatsApp ${channelId}] ${detail}`);
@@ -296,6 +356,14 @@ export async function sendMessage(channelId: string, remoteJid: string, text: st
   if (!runtime || runtime.stopRequested) throw new Error("WhatsApp is not connected")
   const sent = await runtime.socket.sendMessage(remoteJid, { text });
   if (!sent?.key.id) throw new Error("WhatsApp did not confirm the send")
+  return sent.key.id;
+}
+
+export async function sendDocument(channelId: string, remoteJid: string, data: Buffer, filename: string, caption?: string): Promise<string> {
+  const runtime = runtimes.get(channelId);
+  if (!runtime || runtime.stopRequested) throw new Error("WhatsApp is not connected");
+  const sent = await runtime.socket.sendMessage(remoteJid, { document: data, mimetype: "application/pdf", fileName: filename, caption });
+  if (!sent?.key.id) throw new Error("WhatsApp did not confirm the document send");
   return sent.key.id;
 }
 

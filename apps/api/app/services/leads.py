@@ -34,6 +34,10 @@ class LeadContext:
     conversation_id: uuid.UUID
     channel: str
     trusted_sender_jid: str | None = None
+    # The current user turn is server-side evidence for an internal commerce
+    # tool.  It is never model-generated state and is intentionally optional
+    # for non-conversational callers/tests.
+    current_user_text: str | None = None
 
 
 @dataclass

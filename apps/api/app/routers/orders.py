@@ -58,6 +58,79 @@ def _decorate_orders(db: Session, orders: list[RestaurantOrder]) -> list[Restaur
     return orders
 
 
+def _effective_waiter_user_id(
+    db: Session,
+    user: User,
+    client_id: uuid.UUID,
+    role: str,
+    view_as_staff_id: uuid.UUID | None = None,
+) -> uuid.UUID | None:
+    if role != "waiter":
+        return None
+    if not view_as_staff_id:
+        return user.id
+    return db.scalar(
+        select(RestaurantStaff.user_id).where(
+            RestaurantStaff.id == view_as_staff_id,
+            RestaurantStaff.client_id == client_id,
+            RestaurantStaff.role == "waiter",
+            RestaurantStaff.is_active.is_(True),
+        )
+    )
+
+
+def _apply_role_order_scope(query, role: str, waiter_user_id: uuid.UUID | None = None):
+    if role == "waiter":
+        return query.where(RestaurantOrder.created_by_user_id == waiter_user_id)
+    if role == "kitchen":
+        return query.where(
+            or_(
+                and_(
+                    RestaurantOrder.order_status.in_(["confirmed", "preparing"]),
+                    (RestaurantOrder.source == "waiter")
+                    | (RestaurantOrder.payment_status == "confirmed")
+                    | (RestaurantOrder.payment_method == "cash"),
+                ),
+                and_(
+                    RestaurantOrder.ready_at.is_not(None),
+                    RestaurantOrder.order_status.in_(["ready", "on_the_way", "delivered", "served", "closed"]),
+                ),
+            )
+        )
+    if role == "delivery":
+        today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        return query.where(
+            RestaurantOrder.modality == "delivery",
+            or_(
+                RestaurantOrder.order_status.in_(["ready", "on_the_way"]),
+                and_(RestaurantOrder.order_status == "delivered", RestaurantOrder.delivered_at >= today),
+            ),
+        )
+    if role == "cashier":
+        return query.where((RestaurantOrder.modality == "dine_in") | (RestaurantOrder.payment_status == "pending"))
+    return query
+
+
+def _authorized_order(
+    db: Session,
+    client_id: uuid.UUID,
+    order_id: uuid.UUID,
+    role: str,
+    waiter_user_id: uuid.UUID | None = None,
+) -> RestaurantOrder:
+    query = (
+        select(RestaurantOrder)
+        .options(selectinload(RestaurantOrder.items))
+        .where(RestaurantOrder.id == order_id, RestaurantOrder.client_id == client_id)
+    )
+    row = db.scalar(_apply_role_order_scope(query, role, waiter_user_id))
+    if not row:
+        # Do not reveal whether an order exists outside the caller's scope.
+        raise HTTPException(status_code=404, detail="Order not found")
+    row.payment_verification_status = payment_verification_status(db, row)
+    return row
+
+
 def _editable_waiter_order(order: RestaurantOrder, user: User, role: str) -> None:
     if role == "waiter" and order.created_by_user_id != user.id:
         raise HTTPException(status_code=403, detail="A waiter can only edit their own order before preparation")
@@ -65,7 +138,7 @@ def _editable_waiter_order(order: RestaurantOrder, user: User, role: str) -> Non
         raise HTTPException(status_code=409, detail="This order can no longer be edited")
 
 
-@router.get("/{client_id}/orders", response_model=list[RestaurantOrderOut])
+@router.get("/{client_id}/orders", response_model=list[RestaurantOrderOut] | list[DeliveryOrderOut])
 def list_orders(
     client_id: uuid.UUID,
     order_status: str | None = Query(default=None, alias="status"),
@@ -84,29 +157,9 @@ def list_orders(
         panel_role=view_as_role,
         panel_staff_id=view_as_staff_id,
     )
-    waiter_user_id = user.id
-    if view_as_role == "waiter" and view_as_staff_id:
-        waiter_user_id = db.scalar(select(RestaurantStaff.user_id).where(RestaurantStaff.id == view_as_staff_id)) or user.id
+    waiter_user_id = _effective_waiter_user_id(db, user, client_id, role, view_as_staff_id)
     query = select(RestaurantOrder).options(selectinload(RestaurantOrder.items)).where(RestaurantOrder.client_id == client_id)
-    if role == "waiter":
-        query = query.where(RestaurantOrder.created_by_user_id == waiter_user_id)
-    elif role == "kitchen":
-        query = query.where(
-            or_(
-                and_(
-                    RestaurantOrder.order_status.in_(["confirmed", "preparing"]),
-                    (RestaurantOrder.source == "waiter") | (RestaurantOrder.payment_status == "confirmed") | (RestaurantOrder.payment_method == "cash"),
-                ),
-                and_(
-                    RestaurantOrder.ready_at.is_not(None),
-                    RestaurantOrder.order_status.in_(["ready", "on_the_way", "delivered", "served", "closed"]),
-                ),
-            ),
-        )
-    elif role == "delivery":
-        query = query.where(RestaurantOrder.modality == "delivery", RestaurantOrder.order_status.in_(["ready", "on_the_way"]))
-    elif role == "cashier":
-        query = query.where((RestaurantOrder.modality == "dine_in") | (RestaurantOrder.payment_status == "pending"))
+    query = _apply_role_order_scope(query, role, waiter_user_id)
     if order_status == "pending_payment" and role == "admin":
         query = query.where(
             or_(
@@ -126,7 +179,8 @@ def list_orders(
         query = query.where(RestaurantOrder.payment_status == payment_status)
     if search:
         query = query.where(RestaurantOrder.table_number.ilike(f"%{search.strip()}%"))
-    return _decorate_orders(db, db.scalars(query.order_by(RestaurantOrder.created_at.desc()).limit(200)).unique().all())
+    rows = _decorate_orders(db, db.scalars(query.order_by(RestaurantOrder.created_at.desc()).limit(200)).unique().all())
+    return [delivery_order_view(row) for row in rows] if role == "delivery" else rows
 
 
 @router.get("/{client_id}/delivery-orders", response_model=list[DeliveryOrderOut])
@@ -232,7 +286,7 @@ async def retry_delivery_notification(client_id: uuid.UUID, order_id: uuid.UUID,
     return {**row.__dict__, "order_number": order.order_number}
 
 
-@router.get("/{client_id}/orders/{order_id}", response_model=RestaurantOrderOut)
+@router.get("/{client_id}/orders/{order_id}", response_model=RestaurantOrderOut | DeliveryOrderOut)
 def get_order(
     client_id: uuid.UUID,
     order_id: uuid.UUID,
@@ -241,14 +295,16 @@ def get_order(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    restaurant_access(
+    _, role = restaurant_access(
         db,
         user,
         client_id,
         panel_role=view_as_role,
         panel_staff_id=view_as_staff_id,
     )
-    return _order(db, client_id, order_id)
+    waiter_user_id = _effective_waiter_user_id(db, user, client_id, role, view_as_staff_id)
+    order = _authorized_order(db, client_id, order_id, role, waiter_user_id)
+    return delivery_order_view(order) if role == "delivery" else order
 
 
 @router.post("/{client_id}/orders", response_model=RestaurantOrderOut, status_code=status.HTTP_201_CREATED)
@@ -335,7 +391,7 @@ def update_waiter_order_item(
     user: User = Depends(get_current_user),
 ):
     _, role = restaurant_access(db, user, client_id, {"admin", "waiter"})
-    order = _order(db, client_id, order_id)
+    order = _authorized_order(db, client_id, order_id, role, user.id if role == "waiter" else None)
     _editable_waiter_order(order, user, role)
     item = next((row for row in order.items if row.id == item_id and not row.is_cancelled), None)
     if not item:
@@ -357,7 +413,7 @@ def cancel_waiter_order_item(
     user: User = Depends(get_current_user),
 ):
     _, role = restaurant_access(db, user, client_id, {"admin", "waiter"})
-    order = _order(db, client_id, order_id)
+    order = _authorized_order(db, client_id, order_id, role, user.id if role == "waiter" else None)
     _editable_waiter_order(order, user, role)
     item = next((row for row in order.items if row.id == item_id and not row.is_cancelled), None)
     if not item:
@@ -406,7 +462,7 @@ async def _notify_payment_decision(db: Session, order: RestaurantOrder, user: Us
 @router.post("/{client_id}/orders/{order_id}/payment", response_model=RestaurantOrderOut)
 async def confirm_payment(client_id: uuid.UUID, order_id: uuid.UUID, payload: OrderPaymentUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _, role = restaurant_access(db, user, client_id, {"admin", "cashier"})
-    order = _order(db, client_id, order_id)
+    order = _authorized_order(db, client_id, order_id, role)
     if order.order_status == "cancelled":
         raise HTTPException(status_code=409, detail="Cannot confirm payment for a cancelled order")
     if order.source == "whatsapp":
@@ -492,7 +548,7 @@ async def reject_payment(
     user: User = Depends(get_current_user),
 ):
     restaurant_access(db, user, client_id, {"admin"})
-    order = _order(db, client_id, order_id)
+    order = _authorized_order(db, client_id, order_id, "admin")
     if order.source != "whatsapp":
         raise HTTPException(status_code=409, detail="Manual voucher rejection is only for customer orders")
     if order.payment_status == "confirmed":
@@ -541,7 +597,7 @@ def get_payment_receipt(
 @router.patch("/{client_id}/orders/{order_id}/status")
 async def change_order_status(client_id: uuid.UUID, order_id: uuid.UUID, payload: OrderStatusUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _, role = restaurant_access(db, user, client_id)
-    order = _order(db, client_id, order_id)
+    order = _authorized_order(db, client_id, order_id, role, user.id if role == "waiter" else None)
     target = payload.status
     if role == "waiter" and target != "served":
         raise HTTPException(status_code=403, detail="A waiter can only mark ready table orders as served")
@@ -604,7 +660,7 @@ def list_table_accounts(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    restaurant_access(
+    _, role = restaurant_access(
         db,
         user,
         client_id,
@@ -612,6 +668,7 @@ def list_table_accounts(
         panel_role=view_as_role,
         panel_staff_id=view_as_staff_id,
     )
+    waiter_user_id = _effective_waiter_user_id(db, user, client_id, role, view_as_staff_id)
     accounts = db.scalars(
         select(RestaurantTableAccount)
         .options(selectinload(RestaurantTableAccount.orders).selectinload(RestaurantOrder.items))
@@ -623,6 +680,7 @@ def list_table_accounts(
         active_orders = [
             row for row in account.orders
             if row.order_status != "cancelled" and any(not item.is_cancelled for item in row.items)
+            and (role != "waiter" or row.created_by_user_id == waiter_user_id)
         ]
         if not active_orders:
             continue

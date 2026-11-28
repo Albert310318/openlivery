@@ -16,6 +16,25 @@ export function incomingText(message: WAMessage): string | null {
 
 export type IncomingMedia = { kind: "image" | "audio"; mimetype: string };
 
+/**
+ * Content-free classification used by the Papeleria MV QR test gate.  It must
+ * not return a caption, message body, sender or media reference: the bridge
+ * sends only this kind to the API and never downloads the media in that mode.
+ */
+export function incomingTestReceiptKind(message: WAMessage): "text" | "image" | null {
+  const content = extractMessageContent(message.message);
+  if (!content) return null;
+  if (content.imageMessage) return "image";
+  if (
+    content.conversation ||
+    content.extendedTextMessage ||
+    content.buttonsResponseMessage ||
+    content.listResponseMessage ||
+    content.templateButtonReplyMessage
+  ) return "text";
+  return null;
+}
+
 export function incomingMedia(message: WAMessage): IncomingMedia | null {
   const content = extractMessageContent(message.message);
   if (!content) return null;

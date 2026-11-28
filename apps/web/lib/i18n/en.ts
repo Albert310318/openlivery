@@ -1,4 +1,6 @@
 import { subscriptions } from "./dicts/subscriptions";
+import { reports } from "./dicts/reports";
+import { social } from "./dicts/social";
 // English dictionary (source of truth), composed from per-area modules under
 // ./dicts. `es.ts` mirrors this exact shape. Access with dotted paths, e.g.
 // t("nav.clients"), t("clients.list.title").
@@ -29,6 +31,8 @@ export const en = {
   leads: leads.en,
   orders: orders.en,
   subscriptions: subscriptions.en,
+  reports: reports.en,
+  social: social.en,
 };
 
 export type Dictionary = typeof en;

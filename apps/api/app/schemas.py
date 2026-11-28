@@ -16,6 +16,9 @@ class RegisterRequest(BaseModel):
     name: str = Field(min_length=2, max_length=160)
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
+    legal_accepted: bool = False
+    terms_version: str | None = Field(default=None, max_length=80)
+    privacy_version: str | None = Field(default=None, max_length=80)
 
 
 class LoginRequest(BaseModel):
@@ -62,6 +65,22 @@ class AgencyUpdate(BaseModel):
     brand_color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
 
 
+class LegalSettingsUpdate(BaseModel):
+    trade_name: str = Field(min_length=2, max_length=180)
+    public_legal_name: str | None = Field(default=None, max_length=240)
+    public_tax_id: str | None = Field(default=None, max_length=30)
+    public_address: str | None = Field(default=None, max_length=1000)
+    public_privacy_email: EmailStr | None = None
+    public_support_email: EmailStr | None = None
+    internal_notes: str = Field(default="", max_length=4000)
+    review_status: Literal["pending", "reviewed"] = "pending"
+
+
+class LegalDocumentUpdate(BaseModel):
+    version: str = Field(min_length=3, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
+    status: Literal["draft", "pending_review", "published"]
+
+
 class UserOut(ORMModel):
     id: uuid.UUID
     name: str
@@ -72,11 +91,15 @@ class UserOut(ORMModel):
     restaurant_role: str | None = None
     restaurant_client_id: uuid.UUID | None = None
     restaurant_client_name: str | None = None
+    access_profile: Literal["agency", "restaurant", "stationery"] = "agency"
+    stationery_client_ids: list[uuid.UUID] = Field(default_factory=list)
+    stationery_client_name: str | None = None
     email_verification_pending: bool = False
 
 
 class ClientBase(BaseModel):
     name: str = Field(min_length=1, max_length=180)
+    commercial_name: str | None = Field(default=None, max_length=180)
     industry: str = Field(default="", max_length=160)
     description: str = ""
     general_context: str = ""
@@ -89,6 +112,7 @@ class ClientCreate(ClientBase):
 
 class ClientUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=180)
+    commercial_name: str | None = Field(default=None, max_length=180)
     industry: str | None = None
     description: str | None = None
     general_context: str | None = None
@@ -114,6 +138,7 @@ class AgentSummary(ORMModel):
 class ClientOut(ORMModel):
     id: uuid.UUID
     name: str
+    commercial_name: str | None
     industry: str
     description: str
     general_context: str
@@ -476,6 +501,10 @@ class WhatsAppChannelUpdate(BaseModel):
     agent_id: uuid.UUID
 
 
+class WhatsAppChannelTestModeUpdate(BaseModel):
+    enabled: bool
+
+
 class WhatsAppChannelOut(ORMModel):
     id: uuid.UUID
     client_id: uuid.UUID
@@ -486,6 +515,7 @@ class WhatsAppChannelOut(ORMModel):
     qr_code: str | None = None
     last_error: str | None
     is_enabled: bool
+    test_mode_enabled: bool = False
     has_session: bool = False
     last_connected_at: datetime | None
     created_at: datetime
@@ -543,9 +573,10 @@ class WhatsAppInbound(BaseModel):
     text: str = Field(default="", max_length=50000)
     # Optional media (base64) for voice notes / images, processed by the agent's
     # audio/image capabilities before reaching the model.
-    media_kind: str | None = Field(default=None, pattern=r"^(image|audio)$")
+    media_kind: str | None = Field(default=None, pattern=r"^(image|audio|document)$")
     media_base64: str | None = None
     media_mime: str | None = Field(default=None, max_length=100)
+    media_filename: str | None = Field(default=None, max_length=255)
 
 
 class WhatsAppInboundResult(BaseModel):

@@ -36,10 +36,16 @@ export default function PersonalPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [isGeneralAdminClientView, setIsGeneralAdminClientView] = useState(false);
+  const [stationeryProfile, setStationeryProfile] = useState(false);
 
   async function load() {
     const requested = new URLSearchParams(window.location.search).get("client_id");
     const me = await api<User>("/auth/me");
+    if (me.access_profile === "stationery") {
+      setStationeryProfile(true);
+      setClient(await currentClient());
+      return;
+    }
     setIsGeneralAdminClientView(me.is_vendiq_admin && Boolean(requested));
     const selected = requested ? await api<Client>(`/clients/${encodeURIComponent(requested)}`) : await currentClient();
     const [rows, configuredModalities] = await Promise.all([
@@ -98,6 +104,7 @@ export default function PersonalPage() {
   }
 
   if (loading) return <div className="page"><div className="page-loading"><LoaderCircle className="spin" size={18} /> Cargando personal…</div></div>;
+  if (stationeryProfile) return <div className="page personal-page"><PageHead eyebrow={client?.name === "Papeleria Viteri" ? "Papeleria MV" : client?.name || "Papelería"} title="Personal" description="Administra las vendedoras autorizadas y sus números de WhatsApp desde este acceso." action={<Link href="/stationery/sellers" className="button primary">Gestionar vendedoras</Link>} /><section className="card"><h2>Accesos de Papelería</h2><p>Desde aquí puedes agregar, editar, activar o desactivar vendedoras autorizadas. Los roles, pedidos y personal operativo de restaurante no aplican a este perfil.</p></section></div>;
   if (!client) return <div className="page"><div className="alert error">{error || "No se encontró la PYME seleccionada."}</div></div>;
 
   const administrativeBackLink = isGeneralAdminClientView

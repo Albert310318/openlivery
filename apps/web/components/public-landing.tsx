@@ -138,7 +138,7 @@ export function PublicLanding() {
 
       <section className="landing-final-cta"><div><span className="landing-section-label">El siguiente cliente puede estar a un mensaje de distancia</span><h2>Haz que cada conversación<br /><em>cuente.</em></h2><p>Empieza a construir una atención más rápida, ordenada y lista para vender.</p></div><Link href="/registro" className="landing-button landing-button-light">Probar AYV <ArrowRight size={17} /></Link></section>
 
-      <footer className="landing-footer"><Logo /><span>Inteligencia aplicada a las ventas.</span><div><a href="#como-funciona">Cómo funciona</a><a href="#planes">Planes</a><Link href="/login">Iniciar sesión</Link></div><small>© {new Date().getFullYear()} Atiende y Vende. Todos los derechos reservados.</small></footer>
+      <footer className="landing-footer"><Logo /><span>Inteligencia aplicada a las ventas.</span><div><Link href="/politica-de-privacidad">Política de Privacidad</Link><Link href="/terminos">Términos</Link><Link href="/eliminacion-de-datos">Eliminación de datos</Link><Link href="/cookies">Cookies</Link></div><small>© {new Date().getFullYear()} Atiende y Vende. Todos los derechos reservados.</small></footer>
     </main>
   );
 }

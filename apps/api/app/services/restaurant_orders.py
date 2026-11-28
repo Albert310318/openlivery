@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from ..models import Client, User
+from ..deps import is_stationery_user
 from ..models_orders import RestaurantOrder, RestaurantOrderItem, RestaurantTableAccount
 from ..models_restaurant import (
     MenuProduct,
@@ -45,6 +46,8 @@ def restaurant_access(
     panel_role: str | None = None,
     panel_staff_id: uuid.UUID | None = None,
 ) -> tuple[Client, str]:
+    if is_stationery_user(user):
+        raise HTTPException(status_code=404, detail="Restaurant client not found")
     client = db.scalar(select(Client).where(Client.id == client_id, Client.agency_id == user.agency_id) if not user.is_vendiq_admin else select(Client).where(Client.id == client_id))
     if not client:
         raise HTTPException(status_code=404, detail="Restaurant client not found")

@@ -1,17 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { ArrowRight, Bot, Building2, Check, LoaderCircle, ShieldCheck } from "lucide-react";
 import { Alert } from "@/components/ui";
 import { api, messageFrom } from "@/lib/api";
 import { PortalEmailVerification, type VerificationPending } from "@/components/portal-email-verification";
 import { BrandLogo } from "@/components/brand";
+import { LegalFooter } from "@/components/legal-footer";
+import type { PublicLegal } from "@/components/legal-page";
 
 export default function RegistrationPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [pending, setPending] = useState<VerificationPending | null>(null);
+  const [legal, setLegal] = useState<PublicLegal | null>(null);
+  const [legalLoaded, setLegalLoaded] = useState(false);
+
+  useEffect(() => { api<PublicLegal>("/legal/public").then(setLegal).catch(() => setLegal(null)).finally(() => setLegalLoaded(true)); }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -20,6 +26,9 @@ export default function RegistrationPage() {
     const data = new FormData(event.currentTarget);
     const password = String(data.get("password") || "");
     const confirmation = String(data.get("password_confirmation") || "");
+    const terms = legal?.documents.find((item) => item.type === "terms" && item.status === "published");
+    const privacy = legal?.documents.find((item) => item.type === "privacy" && item.status === "published");
+    const legalRequired = Boolean(terms && privacy);
     if (password !== confirmation) {
       setError("Las contraseñas no coinciden.");
       setBusy(false);
@@ -35,6 +44,9 @@ export default function RegistrationPage() {
           whatsapp: data.get("whatsapp"),
           email: data.get("email"),
           password,
+          legal_accepted: legalRequired ? data.get("legal_accepted") === "on" : false,
+          terms_version: terms?.version || null,
+          privacy_version: privacy?.version || null,
         }),
       });
       setPending(result);
@@ -77,13 +89,15 @@ export default function RegistrationPage() {
                 <label>Contraseña<input name="password" required type="password" minLength={8} autoComplete="new-password" /></label>
                 <label>Confirmar contraseña<input name="password_confirmation" required type="password" minLength={8} autoComplete="new-password" /></label>
               </div>
+              {!legalLoaded ? <div className="legal-transition-note" role="status"><span>Consultando las versiones legales…</span></div> : legal?.documents.some((item) => item.type === "terms" && item.status === "published") && legal.documents.some((item) => item.type === "privacy" && item.status === "published") ? <label className="legal-acceptance"><input name="legal_accepted" required type="checkbox" /> <span>He leído y acepto los <Link href="/terminos" target="_blank" rel="noopener noreferrer">Términos y Condiciones</Link> y conozco la <Link href="/privacidad" target="_blank" rel="noopener noreferrer">Política de Privacidad</Link>.</span></label> : <div className="legal-transition-note" role="status"><strong>Documentos legales en transición</strong><span>Los textos están pendientes de completar y revisión legal. Puedes crear tu cuenta; no registraremos una aceptación contractual mientras no exista una versión publicada.</span></div>}
               {error && <Alert>{error}</Alert>}
-              <button className="button primary full" disabled={busy}>{busy && <LoaderCircle className="spin" size={17} />}Crear mi cuenta</button>
+              <button className="button primary full" disabled={busy || !legalLoaded}>{busy && <LoaderCircle className="spin" size={17} />}Crear mi cuenta</button>
             </form>
             <p className="registration-login">¿Ya tienes una cuenta? <Link href="/login">Iniciar sesión</Link></p>
           </div>}
         </section>
       </div>
+      <LegalFooter />
     </main>
   );
 }

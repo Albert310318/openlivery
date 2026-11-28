@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from app.models import Agency, Client, User, now_utc
 from app.security import hash_password, verify_password
+from app.routers import auth as auth_router
 from app.services import portal_verification
 from app.services.email import EmailDeliveryError
 from conftest import TestingSession
@@ -31,6 +32,7 @@ def create_vendiq_admin(email="root@ayv.pe"):
 
 
 def test_verified_account_can_recover_password_without_account_enumeration(client, monkeypatch):
+    monkeypatch.setattr(auth_router, "is_local_development", lambda: False)
     sent = []
     monkeypatch.setattr(
         portal_verification,
@@ -245,6 +247,7 @@ def test_vendiq_admin_smtp_failure_is_indistinguishable_from_unknown_email(clien
 
 
 def test_pending_account_cannot_start_password_recovery(client, monkeypatch):
+    monkeypatch.setattr(auth_router, "is_local_development", lambda: False)
     sent = []
     monkeypatch.setattr(
         portal_verification,

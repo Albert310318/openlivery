@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..database import get_db
-from ..deps import get_current_user
+from ..deps import get_current_user, is_stationery_user, restrict_to_stationery_clients
 from ..models import Client, User
 from ..services.calendar import calendar_connected, clear_calendar_connection, store_refresh_token
 
@@ -47,15 +47,18 @@ class CalendarStatusOut(BaseModel):
 
 
 def _current_client(db: Session, user: User) -> Client | None:
+    query = select(Client).where(Client.agency_id == user.agency_id)
+    query = restrict_to_stationery_clients(query, Client.id, user)
     return db.scalar(
-        select(Client)
-        .where(Client.agency_id == user.agency_id)
+        query
         .order_by(Client.created_at.asc())
         .limit(1)
     )
 
 
 def _client(db: Session, user: User, client_id: uuid.UUID) -> Client:
+    if is_stationery_user(user):
+        raise HTTPException(status_code=404, detail="Client not found")
     client = db.get(Client, client_id)
     if not client:
         raise HTTPException(status_code=404, detail="Client not found")

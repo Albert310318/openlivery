@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     # Rate limiting on public/unauthenticated endpoints (per client IP). Disable
     # only for tests or when a proxy in front already enforces limits.
     rate_limit_enabled: bool = True
+    # Only peers in these networks may supply the client IP forwarding headers.
+    # Docker bridge addresses are included for the local Caddy gateway; operators
+    # must narrow/adjust this list for a different trusted proxy topology.
+    trusted_proxy_cidrs: str = "127.0.0.1/32,::1/128,172.16.0.0/12"
     # A self-hosted instance is single-agency by default: the first registration
     # creates the owner agency and closes public sign-up (like n8n's owner
     # setup). Enable only when one deployment must host many agencies.
@@ -62,6 +66,39 @@ class Settings(BaseSettings):
     google_oauth_authorize_url: str = "https://accounts.google.com/o/oauth2/v2/auth"
     google_oauth_token_url: str = "https://oauth2.googleapis.com/token"
     google_calendar_api_base_url: str = "https://www.googleapis.com/calendar/v3"
+    # Social publishing is fail-closed.  In particular, the Meta Graph version
+    # has no default so a deployment cannot silently keep using an obsolete
+    # version after Meta retires it.
+    meta_app_id: str = ""
+    meta_app_secret: str = ""
+    meta_redirect_uri: str = ""
+    meta_graph_api_version: str = ""
+    meta_oauth_authorize_url: str = "https://www.facebook.com/dialog/oauth"
+    meta_oauth_token_url: str = "https://graph.facebook.com/oauth/access_token"
+    instagram_client_id: str = ""
+    instagram_client_secret: str = ""
+    instagram_redirect_uri: str = ""
+    instagram_api_version: str = ""
+    instagram_oauth_authorize_url: str = "https://www.instagram.com/oauth/authorize"
+    instagram_oauth_token_url: str = "https://api.instagram.com/oauth/access_token"
+    instagram_api_base_url: str = "https://graph.instagram.com"
+    tiktok_client_key: str = ""
+    tiktok_client_secret: str = ""
+    tiktok_redirect_uri: str = ""
+    tiktok_oauth_authorize_url: str = "https://www.tiktok.com/v2/auth/authorize/"
+    tiktok_oauth_token_url: str = "https://open.tiktokapis.com/v2/oauth/token/"
+    tiktok_api_base_url: str = "https://open.tiktokapis.com"
+    # Request optional TikTok publishing scopes only after the corresponding
+    # product/scopes have been approved for this app.  Accepted values:
+    # disabled, upload, direct, both.
+    tiktok_content_posting_mode: str = "disabled"
+    public_media_base_url: str = ""
+    social_worker_enabled: bool = False
+    social_worker_poll_seconds: int = 15
+    # Marketing creatives use the agency's encrypted OpenAI credential. Models
+    # are deployment configuration, never tenant-controlled request values.
+    marketing_copy_model: str = "gpt-4.1-mini"
+    marketing_image_model: str = "gpt-image-2"
 
     model_config = SettingsConfigDict(
         env_file=(REPO_ROOT / ".env", APP_DIR / ".env"),

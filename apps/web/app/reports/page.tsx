@@ -33,6 +33,7 @@ export default function ReportsPage() {
   const [cashCounted, setCashCounted] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [stationeryProfile, setStationeryProfile] = useState(false);
 
   async function loadReport(clientId: string, start = from, end = to) {
     const result = await api<Report>(`/restaurants/${clientId}/reports/sales?from=${start}&to=${end}`);
@@ -41,8 +42,17 @@ export default function ReportsPage() {
 
   useEffect(() => {
     const requested = new URLSearchParams(window.location.search).get("client_id");
-    Promise.all([api<User>("/auth/me"), requested ? api<Client>(`/clients/${requested}`) : currentClient()])
-      .then(([, selected]) => { setClient(selected); return loadReport(selected.id); })
+    api<User>("/auth/me")
+      .then(async (me) => {
+        if (me.access_profile === "stationery") {
+          setStationeryProfile(true);
+          setClient(await currentClient());
+          return;
+        }
+        const selected = requested ? await api<Client>(`/clients/${requested}`) : await currentClient();
+        setClient(selected);
+        return loadReport(selected.id);
+      })
       .catch((reason) => setError(messageFrom(reason)))
       .finally(() => setLoading(false));
   }, []);
@@ -71,6 +81,7 @@ export default function ReportsPage() {
   const paymentRows = useMemo(() => Object.entries(report?.payment_totals || {}), [report]);
 
   if (loading && !report) return <div className="page"><div className="page-loading"><LoaderCircle className="spin" size={18} /> Cargando reportes…</div></div>;
+  if (stationeryProfile) return <div className="page reports-page"><PageHead eyebrow={client?.name === "Papeleria Viteri" ? "Papeleria MV" : client?.name || "Papelería"} title="Reporte de envío de cotizaciones" description="Esta vista estará disponible cuando las cotizaciones enviadas cuenten con registro persistente." /><section className="card"><h2>Próximamente</h2><p>No se muestran datos inventados ni reportes de restaurante. La futura implementación registrará únicamente eventos de cotización de esta empresa.</p></section></div>;
   return <div className="page reports-page">
     <PageHead eyebrow={client?.name || "RESTAURANTE"} title="Reportes y ventas" description="Solo pagos confirmados por Administrador o Caja." action={client && <a className="button secondary" href={`/api/restaurants/${client.id}/reports/sales.pdf?from=${from}&to=${to}`}><Download size={16} /> Descargar reporte PDF</a>} />
     {error && <div className="alert error">{error}</div>}

@@ -21,8 +21,8 @@ from ..database import get_db
 from ..models import Message, WhatsAppCloudChannel, now_utc
 from ..ratelimit import whatsapp_cloud_webhook_rate_limit
 from ..security import decrypt_secret
-from ..services.whatsapp_cloud import fetch_media, send_image, send_text
-from ..services.whatsapp_inbound import InboundMessage, process_inbound
+from ..services.whatsapp_cloud import fetch_media, send_document, send_image, send_text
+from ..services.whatsapp_inbound import InboundMessage, process_inbound, stationery_inbound_is_rejected
 
 
 public_router = APIRouter(prefix="/public/whatsapp-cloud", tags=["WhatsApp Cloud public"])
@@ -69,18 +69,20 @@ def _parse_message(message: dict, contacts: dict[str, str]) -> InboundMessage | 
         "external_chat_id": sender,
         "sender_name": contacts.get(sender),
         "message_timestamp": _message_timestamp(message.get("timestamp")),
+        "is_forwarded": bool((message.get("context") or {}).get("forwarded")),
     }
     if not base["external_message_id"] or not sender:
         return None
     if kind == "text":
         return InboundMessage(**base, text=message.get("text", {}).get("body") or "")
-    if kind in {"image", "audio"}:
+    if kind in {"image", "audio", "document"}:
         media = message.get(kind) or {}
         return InboundMessage(
             **base,
             text=media.get("caption") or "",
             media_kind=kind,
             media_mime=(media.get("mime_type") or "").split(";")[0] or None,
+            media_filename=media.get("filename") or None,
         )
     return None
 
@@ -134,6 +136,10 @@ async def _handle_message(
     raw_message: dict,
     access_token: str | None,
 ) -> None:
+    # This runs before media retrieval; process_inbound enforces the same
+    # gate for every caller before any conversation or AI work.
+    if stationery_inbound_is_rejected(db, channel, inbound):
+        return
     if inbound.media_kind and access_token:
         media_id = (raw_message.get(inbound.media_kind) or {}).get("id")
         if media_id:
@@ -143,12 +149,18 @@ async def _handle_message(
             except HTTPException:
                 inbound.media_bytes = None
     try:
+        class CloudDocumentAdapter:
+            async def send_document(self, *, recipient, document, filename, caption):
+                if not access_token or not channel.phone_number_id:
+                    raise RuntimeError("Cloud channel unavailable")
+                return await send_document(access_token, channel.phone_number_id, recipient, document, filename, caption)
         result = await process_inbound(
             db,
             channel,
             inbound,
             conversation_channel="whatsapp_cloud",
             channel_fk_field="whatsapp_cloud_channel_id",
+            stationery_document_adapter=CloudDocumentAdapter(),
         )
     except Exception as exc:
         channel.last_error = f"An inbound message could not be processed: {str(exc)[:400]}"

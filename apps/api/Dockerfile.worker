@@ -1,0 +1,5 @@
+ARG API_IMAGE=openlivery-api:latest
+FROM ${API_IMAGE}
+
+ENTRYPOINT ["python", "-m", "app.stationery_worker"]
+CMD []

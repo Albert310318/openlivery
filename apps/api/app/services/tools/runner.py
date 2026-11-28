@@ -5,12 +5,20 @@ semantics (HTTPException 502 on provider failure), same Completion result —
 plus tool_calls metadata when tools ran.
 """
 
+import json
+import re
+from dataclasses import replace
+
 import httpx
+from decimal import Decimal, InvalidOperation
 from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ...models import Agent, AgentTool, Client, Lead, LeadConversation, Message
+from ...models_stationery import StationeryCatalogItem, StationeryCatalogVersion
+from ...models_stationery_access import StationeryClientAdmin
+from ..stationery_catalog import normalize_search_text
 from ..ai import Completion, chat_completion
 from ..leads import LeadContext, trusted_whatsapp_phone
 from ..lead_handoffs import handoff_available
@@ -36,9 +44,12 @@ from .internal import (
     TRUSTED_WHATSAPP_LEAD_RULE,
     RESTAURANT_ORDER_TOOL_SCHEMA,
     RESTAURANT_PAYMENT_REPORT_TOOL_SCHEMA,
+    STATIONERY_CATALOG_RULES,
+    STATIONERY_CATALOG_TOOL_SCHEMA,
     pending_restaurant_payment_message,
 )
-from .loop import anthropic_tool_loop, openai_tool_loop
+from .loop import _record, anthropic_tool_loop, openai_tool_loop
+from .internal import execute_internal_tool
 from .specs import ToolSpec, build_tool_specs
 
 # Injected whenever the agent has tools: a failing tool must never be papered
@@ -128,6 +139,195 @@ def _enforce_restaurant_payment_continuation(
     return Completion(text, completion.input_tokens, completion.output_tokens, tool_calls=completion.tool_calls)
 
 
+def _stationery_money(value: object) -> str | None:
+    try:
+        return f"{Decimal(str(value)).quantize(Decimal('0.01')):.2f}"
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def _completed_stationery_quote(completion: Completion) -> Completion:
+    """Render server-calculated stationery amounts, including partial quotes.
+
+    The catalog tool is the pricing authority.  Resolved lines and the total
+    must be rendered even when other lines await a product/presentation
+    selection.  Pending lines never receive an invented amount.
+    """
+
+    quote = next(
+        (call.get("stationery_quote") for call in reversed(completion.tool_calls or []) if call.get("stationery_quote")),
+        None,
+    )
+    if not isinstance(quote, dict) or not isinstance(quote.get("lines"), list):
+        return completion
+    total = _stationery_money(quote.get("total"))
+    if total is None:
+        return completion
+
+    rows = ["COTIZACIÓN PRELIMINAR", ""]
+    has_pending = False
+    for line in quote["lines"]:
+        if not isinstance(line, dict):
+            return completion
+        if not line.get("included_in_total"):
+            has_pending = True
+            requested = line.get("requested")
+            original = line.get("original_text")
+            status = line.get("status")
+            label = original if isinstance(original, str) and original else None
+            if label is None and isinstance(requested, dict):
+                label = requested.get("description")
+            if not isinstance(label, str) or not label:
+                return completion
+            rows.append(f"- PENDIENTE DE SELECCIÓN — {label}" + (f" ({status})" if isinstance(status, str) else ""))
+            continue
+        selected = line.get("selected")
+        subtotal = _stationery_money(line.get("subtotal"))
+        if not isinstance(selected, dict) or subtotal is None:
+            return completion
+        code = selected.get("code")
+        description = selected.get("description")
+        breakdown = selected.get("presentation_breakdown")
+        if not isinstance(code, str) or not isinstance(description, str) or not isinstance(breakdown, list) or not breakdown:
+            return completion
+        presentations: list[str] = []
+        for part in breakdown:
+            if not isinstance(part, dict):
+                return completion
+            count, label, units, price = part.get("commercial_quantity"), part.get("presentation"), part.get("units_per_presentation"), _stationery_money(part.get("price_per_presentation"))
+            if not isinstance(count, int) or count < 1 or not isinstance(label, str) or not isinstance(units, int) or units < 1 or price is None:
+                return completion
+            unit_note = f" de {units}" if units > 1 else ""
+            presentations.append(f"{count} {label}{unit_note} × S/ {price}")
+        rows.append(f"- {code} — {description}: {' + '.join(presentations)} = S/ {subtotal}")
+    for rejection in quote.get("rejected_requests", []):
+        if isinstance(rejection, str) and rejection:
+            rows.append(f"- NO INCORPORADO — {rejection}")
+    total_label = "TOTAL PARCIAL" if has_pending else "TOTAL"
+    rows.extend([
+        "",
+        f"{total_label}: S/ {total}",
+        *( ["Hay líneas pendientes de selección; sus importes no se han incluido."] if has_pending else [] ),
+        "Sujeta a verificación de disponibilidad. La aprobación final de la vendedora autorizada sigue siendo obligatoria antes de generar el PDF.",
+    ])
+    return Completion("\n".join(rows), completion.input_tokens, completion.output_tokens, tool_calls=completion.tool_calls)
+
+
+_STATIONERY_CODE = r"[A-ZÁÉÍÓÚÑ]{2,16}-\d{1,12}"
+_STATIONERY_PRESENTATION = r"DOC(?:ENA(?:S)?)?|CAJA(?:S)?|PAQ(?:UETE(?:S)?)?|UNI(?:DAD(?:ES)?)?"
+_STATIONERY_LINE = re.compile(
+    rf"^\s*(?:(?P<before>{_STATIONERY_CODE})\s*[:—–-]?\s*)?"
+    rf"(?P<quantity>\d+)\s*(?P<presentation>{_STATIONERY_PRESENTATION})\b"
+    r"(?P<presentation_size>\s+de\s+(?P<presentation_units>\d+)\s+unidades?)?"
+    rf"(?:\s*(?P<after>{_STATIONERY_CODE}))?(?:\s*(?:×|x)\s*(?:S/\s*)?[\d.,]+)?"
+    r"(?:\s*[-—–:]\s*|\s+de\s+)?(?P<description>.*)$",
+    re.IGNORECASE,
+)
+
+
+def _server_stationery_items(db: Session, context: LeadContext, text: str) -> list[dict] | None:
+    """Parse explicit list rows without trusting the model's tool arguments.
+
+    A commercial presentation is a count of packages, not a physical-unit
+    conversion.  Codes are resolved again from the active tenant snapshot so
+    client text cannot select a product or a price from another company.
+    """
+    version = db.scalar(select(StationeryCatalogVersion).where(
+        StationeryCatalogVersion.client_id == context.client_id,
+        StationeryCatalogVersion.status == "active",
+    ).order_by(StationeryCatalogVersion.version_number.desc()).limit(1))
+    if version is None:
+        return None
+    catalog = {
+        item.code.casefold(): item.description
+        for item in db.scalars(select(StationeryCatalogItem).where(
+            StationeryCatalogItem.client_id == context.client_id,
+            StationeryCatalogItem.catalog_version_id == version.id,
+        ))
+    }
+    items: list[dict] = []
+    # Lists arrive as prose too.  Split only on a new explicit commercial
+    # quantity, never on arbitrary words, so each catalog lookup remains
+    # traceable to one customer line.
+    rows: list[str] = []
+    # ``30 unidades`` in ``1 caja de 30 unidades`` is the size of the
+    # first package, not a second commercial row.  A new row therefore
+    # cannot start immediately after ``de ``.
+    marker = rf"(?<!de )(?=\b\d+\s+(?:{_STATIONERY_PRESENTATION}|cajitas?|sueltos?)\b)"
+    for raw in re.split(r"[\n;]+", text):
+        # An explicit catalog code binds the commercial quantity to this row.
+        # Splitting its ``1 CAJA``/``6 UNIDADES`` fragment would discard that
+        # code and turn an otherwise verifiable row into a description-only
+        # lookup.  The prose splitter remains for uncoded multi-item input.
+        if re.search(_STATIONERY_CODE, raw, re.I):
+            rows.append(raw.strip(" .,-"))
+        else:
+            rows.extend(piece.strip(" .,-") for piece in re.split(marker, raw, flags=re.I) if piece.strip(" .,-"))
+    brands = [value for value in db.scalars(select(StationeryCatalogItem.brand).where(
+        StationeryCatalogItem.client_id == context.client_id,
+        StationeryCatalogItem.catalog_version_id == version.id,
+    ).distinct()).all() if value]
+    for raw in rows:
+        # The prefix trimming is only for prose that preceded an uncoded
+        # commercial list.  On a coded row it would remove the very catalog
+        # identifier needed to keep the presentation bound to its item.
+        if not re.search(_STATIONERY_CODE, raw, re.I):
+            raw = re.sub(
+                rf"^.*?(?=\b\d+\s+(?:{_STATIONERY_PRESENTATION}|cajitas?|sueltos?)\b)",
+                "", raw, count=1,
+                flags=re.I,
+            )
+        raw = re.sub(r"\bcajitas?\b", "CAJA", raw, flags=re.I)
+        raw = re.sub(r"\bsueltos?\b", "UNIDADES", raw, flags=re.I)
+        match = _STATIONERY_LINE.match(raw.strip())
+        if not match:
+            continue
+        code = (match.group("before") or match.group("after") or "").upper()
+        # A coded line resolves its description exclusively from the active
+        # catalog.  This deliberately ignores a model/user paraphrase.
+        description = catalog.get(code.casefold()) if code else match.group("description").strip()
+        # A trailing amount is customer context, never catalog input.  Remove
+        # it before the description lookup so it cannot make an otherwise
+        # exact V2 product look like a different item.
+        if not code:
+            description = re.sub(r"\s*[:×x-]?\s*S/\s*[\d.,]+\s*\.?\s*$", "", description, flags=re.I)
+        if not description:
+            continue
+        brand = next((value for value in brands if normalize_search_text(value) in normalize_search_text(description)), None)
+        if brand:
+            description = re.sub(re.escape(brand), "", description, flags=re.I).strip(" ,.-")
+        presentation = match.group("presentation")
+        presentation_units = match.group("presentation_units")
+        if presentation_units:
+            presentation = f"{presentation} de {presentation_units} unidades"
+        items.append({
+            "description": description,
+            "quantity": int(match.group("quantity")),
+            "presentation": presentation,
+            **({"brand": brand} if brand else {}),
+            **({"code": code} if code else {}),
+        })
+    return items or None
+
+
+async def _server_stationery_completion(
+    db: Session, context: LeadContext, text: str,
+) -> Completion | None:
+    items = _server_stationery_items(db, context, text)
+    if not items:
+        return None
+    result, is_error = await execute_internal_tool(
+        db, "consultar_catalogo_papeleria", {"items": items}, context,
+    )
+    calls: list[dict] = []
+    _record(calls, "consultar_catalogo_papeleria", {"items": items}, result, is_error)
+    if is_error:
+        return Completion("No pude validar esa lista contra el catálogo activo.", 0, 0, tool_calls=calls)
+    # Do not let a model rewrite the server result or ask to reconfirm a
+    # resolved product/presentation.  The renderer uses only tool metadata.
+    return _completed_stationery_quote(Completion("", 0, 0, tool_calls=calls))
+
+
 def _sales_qualification_rules(db: Session, agent: Agent, context: LeadContext) -> str:
     """Guide WhatsApp sales agents to qualify progressively before handoff."""
     if context.channel not in ("whatsapp", "whatsapp_cloud"):
@@ -202,36 +402,79 @@ async def run_completion(
     rows = db.scalars(select(AgentTool).where(AgentTool.agent_id == agent.id, AgentTool.enabled.is_(True))).all()
     specs = build_tool_specs(list(rows))
     if tool_context is not None:
-        has_trusted_whatsapp_phone = trusted_whatsapp_phone(db, tool_context) is not None
-        identity_description = (
-            "The server already has the validated WhatsApp sender phone, so an explicit user-provided identity "
-            "is not required for a new lead. Do not include the channel phone in arguments or evidence and do not "
-            "ask for the same number merely to create the lead."
-            if has_trusted_whatsapp_phone else
-            "A new lead requires an explicitly provided name, phone, or email; do not call this tool for an "
-            "anonymous interest-only first turn."
-        )
-        specs.insert(
-            0,
-            ToolSpec(
-                name="create_or_update_lead",
-                description=(
-                    "Create or update the current prospect's lead record using only information explicitly stated "
-                    "in user messages. Assistant recommendations or statements are not prospect data. Make one "
-                    "consolidated call per user turn. Include one exact user quote or a list of exact user quotes in "
-                    "evidence for every supplied data field. Multiple quotes may consolidate facts from several user "
-                    f"turns. {identity_description} Interest, budget, or notes may be sent without "
-                    "repeating identity when a lead is already linked. Call it again when the prospect provides new "
-                    "or corrected information."
+        # The client comes only from the authenticated conversation context.
+        # A stationery client is an explicit tenant assignment, never a name
+        # or a model-supplied identifier.
+        client = db.scalar(select(Client).where(
+            Client.id == tool_context.client_id,
+            Client.agency_id == tool_context.agency_id,
+        ))
+        stationery_mode = client is not None and db.scalar(
+            select(StationeryClientAdmin.client_id).where(
+                StationeryClientAdmin.client_id == tool_context.client_id,
+            )
+        ) is not None
+        if stationery_mode:
+            # Playground reaches this shared completion entry point.  Resolve
+            # explicit commercial rows here, before a provider can convert a
+            # package count (for example 2 DOC) into a different count.
+            user_text = next(
+                (str(message.get("content", "")) for message in reversed(messages)
+                 if message.get("role") == "user"),
+                "",
+            )
+            # All internal stationery calls made by the provider loop receive
+            # the literal current turn.  This lets the backend enforce
+            # CONSERVAR/SELECCIONAR/etc. instead of trusting transformed tool
+            # arguments such as "24 docenas".
+            tool_context = replace(tool_context, current_user_text=user_text)
+            server_quote = await _server_stationery_completion(db, tool_context, user_text)
+            if server_quote is not None:
+                return server_quote
+            specs.insert(
+                0,
+                ToolSpec(
+                    name="consultar_catalogo_papeleria",
+                    description=(
+                        "Build a read-only PRELIMINARY stationery quote from this conversation's active tenant catalog. "
+                        "Use it for every school-supply list before giving prices or availability. It never creates "
+                        "a lead, order, final quote, PDF, or message delivery."
+                    ),
+                    input_schema=STATIONERY_CATALOG_TOOL_SCHEMA,
+                    internal_name="consultar_catalogo_papeleria",
                 ),
-                input_schema=LEAD_TOOL_SCHEMA,
-                internal_name="create_or_update_lead",
-            ),
-        )
-        client = db.get(Client, tool_context.client_id)
-        restaurant_mode = is_restaurant_client(client)
-        if restaurant_mode:
-            specs = [spec for spec in specs if spec.name != "create_or_update_lead"]
+            )
+            messages = _with_lead_rules(messages, STATIONERY_CATALOG_RULES)
+        else:
+            has_trusted_whatsapp_phone = trusted_whatsapp_phone(db, tool_context) is not None
+            identity_description = (
+                "The server already has the validated WhatsApp sender phone, so an explicit user-provided identity "
+                "is not required for a new lead. Do not include the channel phone in arguments or evidence and do not "
+                "ask for the same number merely to create the lead."
+                if has_trusted_whatsapp_phone else
+                "A new lead requires an explicitly provided name, phone, or email; do not call this tool for an "
+                "anonymous interest-only first turn."
+            )
+            specs.insert(
+                0,
+                ToolSpec(
+                    name="create_or_update_lead",
+                    description=(
+                        "Create or update the current prospect's lead record using only information explicitly stated "
+                        "in user messages. Assistant recommendations or statements are not prospect data. Make one "
+                        "consolidated call per user turn. Include one exact user quote or a list of exact user quotes in "
+                        "evidence for every supplied data field. Multiple quotes may consolidate facts from several user "
+                        f"turns. {identity_description} Interest, budget, or notes may be sent without "
+                        "repeating identity when a lead is already linked. Call it again when the prospect provides new "
+                        "or corrected information."
+                    ),
+                    input_schema=LEAD_TOOL_SCHEMA,
+                    internal_name="create_or_update_lead",
+                ),
+            )
+            restaurant_mode = is_restaurant_client(client)
+            if restaurant_mode:
+                specs = [spec for spec in specs if spec.name != "create_or_update_lead"]
             restaurant_specs = [
                 ToolSpec(
                     name="consultar_menu",
@@ -276,9 +519,9 @@ async def run_completion(
                     internal_name="registrar_pago_reportado",
                 ),
             ]
-            specs[0:0] = restaurant_specs
-        calendar_is_connected = bool(client and calendar_connected(client)) and not restaurant_mode
-        if calendar_is_connected:
+            if restaurant_mode:
+                specs[0:0] = restaurant_specs
+            calendar_is_connected = bool(client and calendar_connected(client)) and not restaurant_mode
             calendar_specs = [
                 ToolSpec(
                     name="consultar_disponibilidad",
@@ -305,61 +548,62 @@ async def run_completion(
                     internal_name="cancelar_cita",
                 ),
             ]
-            specs[1:1] = calendar_specs
-        if not restaurant_mode and handoff_available(db, tool_context):
-            specs.insert(
-                1,
-                ToolSpec(
-                    name="notify_sales_advisor",
-                    description=(
-                        "Notify this client's configured sales advisor after explicit acceptance, or after an "
-                        "unequivocal contact time/day/method response to the immediately preceding advisor-contact "
-                        "coordination question. Supply only the exact literal prospect quote."
-                    ),
-                    input_schema=SALES_ADVISOR_TOOL_SCHEMA,
-                    internal_name="notify_sales_advisor",
-                ),
-            )
-        if restaurant_mode:
-            specs.insert(
-                0,
-                ToolSpec(
-                    name="create_restaurant_order",
-                    description=(
-                        "Create the confirmed order for the current restaurant conversation. "
-                        "Call only after the customer explicitly confirms all items and the product subtotal. "
-                        "The server validates the structured menu; delivery is coordinated externally and is never added to the restaurant order total."
-                    ),
-                    input_schema=RESTAURANT_ORDER_TOOL_SCHEMA,
-                    internal_name="create_restaurant_order",
-                ),
-            )
-            specs.insert(
-                1,
-                ToolSpec(
-                    name="report_restaurant_payment",
-                    description=(
-                        "Record the operation and amount explicitly reported by the customer for the current pending order. "
-                        "This never confirms payment; it sends the voucher and payment data to manual administrator review."
-                    ),
-                    input_schema=RESTAURANT_PAYMENT_REPORT_TOOL_SCHEMA,
-                    internal_name="report_restaurant_payment",
-                ),
-            )
-        lead_rules = LEAD_CAPTURE_RULES
-        if has_trusted_whatsapp_phone:
-            lead_rules = f"{lead_rules} {TRUSTED_WHATSAPP_LEAD_RULE}"
-        if handoff_available(db, tool_context):
-            lead_rules = f"{lead_rules} {SALES_ADVISOR_RULES}"
-        if restaurant_mode:
-            lead_rules = f"{lead_rules} {RESTAURANT_ORDER_RULES}"
-        if not restaurant_mode:
             if calendar_is_connected:
-                lead_rules = f"{lead_rules} {CALENDAR_RULES}"
-            qualification_rules = _sales_qualification_rules(db, agent, tool_context)
-            if qualification_rules:
-                lead_rules = f"{lead_rules} {qualification_rules}"
-        messages = _with_lead_rules(messages, lead_rules)
+                specs[1:1] = calendar_specs
+            if not restaurant_mode and handoff_available(db, tool_context):
+                specs.insert(
+                    1,
+                    ToolSpec(
+                        name="notify_sales_advisor",
+                        description=(
+                            "Notify this client's configured sales advisor after explicit acceptance, or after an "
+                            "unequivocal contact time/day/method response to the immediately preceding advisor-contact "
+                            "coordination question. Supply only the exact literal prospect quote."
+                        ),
+                        input_schema=SALES_ADVISOR_TOOL_SCHEMA,
+                        internal_name="notify_sales_advisor",
+                    ),
+                )
+            if restaurant_mode:
+                specs.insert(
+                    0,
+                    ToolSpec(
+                        name="create_restaurant_order",
+                        description=(
+                            "Create the confirmed order for the current restaurant conversation. "
+                            "Call only after the customer explicitly confirms all items and the product subtotal. "
+                            "The server validates the structured menu; delivery is coordinated externally and is never added to the restaurant order total."
+                        ),
+                        input_schema=RESTAURANT_ORDER_TOOL_SCHEMA,
+                        internal_name="create_restaurant_order",
+                    ),
+                )
+                specs.insert(
+                    1,
+                    ToolSpec(
+                        name="report_restaurant_payment",
+                        description=(
+                            "Record the operation and amount explicitly reported by the customer for the current pending order. "
+                            "This never confirms payment; it sends the voucher and payment data to manual administrator review."
+                        ),
+                        input_schema=RESTAURANT_PAYMENT_REPORT_TOOL_SCHEMA,
+                        internal_name="report_restaurant_payment",
+                    ),
+                )
+            lead_rules = LEAD_CAPTURE_RULES
+            if has_trusted_whatsapp_phone:
+                lead_rules = f"{lead_rules} {TRUSTED_WHATSAPP_LEAD_RULE}"
+            if handoff_available(db, tool_context):
+                lead_rules = f"{lead_rules} {SALES_ADVISOR_RULES}"
+            if restaurant_mode:
+                lead_rules = f"{lead_rules} {RESTAURANT_ORDER_RULES}"
+            if not restaurant_mode:
+                if calendar_is_connected:
+                    lead_rules = f"{lead_rules} {CALENDAR_RULES}"
+                qualification_rules = _sales_qualification_rules(db, agent, tool_context)
+                if qualification_rules:
+                    lead_rules = f"{lead_rules} {qualification_rules}"
+            messages = _with_lead_rules(messages, lead_rules)
     if not specs:
         return await chat_completion(agent.provider, base_url, api_key, model, messages, temperature=temperature, max_tokens=max_tokens)
     messages = _with_tool_rules(messages)
@@ -372,6 +616,7 @@ async def run_completion(
             completion = await openai_tool_loop(
                 base_url, api_key, model, messages, specs, temperature, max_tokens, db, tool_context
             )
+        completion = _completed_stationery_quote(completion)
         return _enforce_restaurant_payment_continuation(db, agent, tool_context, completion)
     except HTTPException:
         raise

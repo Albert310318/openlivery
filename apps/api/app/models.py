@@ -67,12 +67,59 @@ class User(Base):
     agency: Mapped[Agency] = relationship(back_populates="users")
 
 
+class LegalSettings(Base):
+    """Platform operator data. Public fields never inherit from an admin profile."""
+
+    __tablename__ = "legal_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    trade_name: Mapped[str] = mapped_column(String(180), default="Atiende y Vende (AYY)", server_default="Atiende y Vende (AYY)")
+    public_legal_name: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    public_tax_id: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    public_address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    public_privacy_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    public_support_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    internal_notes: Mapped[str] = mapped_column(Text, default="", server_default="")
+    review_status: Mapped[str] = mapped_column(String(30), default="pending", server_default="pending")
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
+
+
+class LegalDocumentVersion(Base):
+    __tablename__ = "legal_document_versions"
+    __table_args__ = (UniqueConstraint("document_type", "version", name="uq_legal_document_type_version"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
+    document_type: Mapped[str] = mapped_column(String(40), index=True)
+    version: Mapped[str] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(30), default="draft", server_default="draft", index=True)
+    content_snapshot: Mapped[dict] = mapped_column(JSON)
+    effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
+
+
+class UserLegalAcceptance(Base):
+    __tablename__ = "user_legal_acceptances"
+    __table_args__ = (UniqueConstraint("user_id", "terms_document_id", "privacy_document_id", name="uq_user_legal_acceptance_versions"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    agency_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agencies.id", ondelete="CASCADE"), index=True)
+    terms_document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("legal_document_versions.id", ondelete="RESTRICT"), index=True)
+    privacy_document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("legal_document_versions.id", ondelete="RESTRICT"), index=True)
+    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
+
+
 class Client(Base):
     __tablename__ = "clients"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
     agency_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agencies.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(180), index=True)
+    # The legal/internal company name remains stable.  This optional value is
+    # the customer-facing trade name used in UI and commercial documents.
+    commercial_name: Mapped[str | None] = mapped_column(String(180), nullable=True)
     industry: Mapped[str] = mapped_column(String(160), default="")
     description: Mapped[str] = mapped_column(Text, default="")
     general_context: Mapped[str] = mapped_column(Text, default="")
@@ -250,6 +297,9 @@ class WhatsAppChannel(Base):
     encrypted_qr: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # This is intentionally not a general channel switch.  The router only
+    # permits it for the one, explicitly allow-listed QR test channel.
+    test_mode_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     last_connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
@@ -257,6 +307,26 @@ class WhatsAppChannel(Base):
     client: Mapped[Client] = relationship(back_populates="whatsapp_channel")
     agent: Mapped[Agent] = relationship(back_populates="whatsapp_channels")
     conversations: Mapped[list["Conversation"]] = relationship(back_populates="whatsapp_channel")
+
+
+class WhatsAppQrTestReceipt(Base):
+    """Minimal, content-free receipt captured while the QR test gate is on."""
+
+    __tablename__ = "whatsapp_qr_test_receipts"
+    __table_args__ = (
+        UniqueConstraint("channel_id", "external_message_id", name="uq_whatsapp_qr_test_receipt_message"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_uuid)
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("whatsapp_channels.id", ondelete="CASCADE"), index=True
+    )
+    # A transport identifier only.  Do not add sender, text, captions, URLs,
+    # filenames or media bytes to this audit record.
+    external_message_id: Mapped[str] = mapped_column(String(255))
+    message_kind: Mapped[str] = mapped_column(String(16), default="text")
+    has_media: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
 class WhatsAppCloudChannel(Base):
@@ -621,3 +691,7 @@ from . import models_promotions  # noqa: E402, F401
 from . import models_subscription_activation  # noqa: E402, F401
 from . import models_restaurant  # noqa: E402, F401
 from . import models_orders  # noqa: E402, F401
+from . import models_marketing  # noqa: E402, F401
+from . import models_stationery  # noqa: E402, F401
+from . import models_stationery_access  # noqa: E402, F401
+from . import models_stationery_quotations  # noqa: E402, F401

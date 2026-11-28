@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChefHat, LoaderCircle, Pencil, Plus, Trash2, Truck, Utensils } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { api, messageFrom } from "@/lib/api";
 import { currentClient } from "@/lib/clients";
+import { createVisiblePoller } from "@/lib/visible-poller.mjs";
 import { Modal, PageHead } from "@/components/ui";
 import type { Client, DeliveryNotification, DeliveryOrder, RestaurantMenuCategory, RestaurantOrder, RestaurantOrderItem, RestaurantTableAccount, User } from "@/types";
 
@@ -98,6 +99,8 @@ export default function OrdersPage() {
   const [paymentError, setPaymentError] = useState("");
   const composerRef = useRef<HTMLElement | null>(null);
   const tableInputRef = useRef<HTMLInputElement | null>(null);
+  const liveRequestRef = useRef<Promise<void> | null>(null);
+  const savingRef = useRef(false);
   const viewAsRole = params.get("view_as_role");
   const viewAsStaffId = params.get("view_as_staff_id");
   const isAdminPanelView = Boolean(viewAsRole && viewAsStaffId);
@@ -119,6 +122,49 @@ export default function OrdersPage() {
 
   useEffect(() => { if (!productId && products[0]) setProductId(products[0].id); }, [productId, products]);
 
+  const loadLiveData = useCallback(async (clientId: string, effectiveRole: string) => {
+    if (liveRequestRef.current) return liveRequestRef.current;
+    const request = (async () => {
+      if (effectiveRole === "waiter") {
+        setTableAccounts(await api<RestaurantTableAccount[]>(`/restaurants/${clientId}/table-accounts${panelQuery}`));
+        setOrders([]);
+        return;
+      }
+      if (effectiveRole === "cashier") {
+        const [nextOrders, nextTableAccounts] = await Promise.all([
+          api<RestaurantOrder[]>(`/restaurants/${clientId}/orders${panelQuery}`),
+          api<RestaurantTableAccount[]>(`/restaurants/${clientId}/table-accounts${panelQuery}`),
+        ]);
+        setOrders(nextOrders);
+        setTableAccounts(nextTableAccounts);
+        return;
+      }
+      if (effectiveRole === "delivery") {
+        setDeliveryOrders(await api<DeliveryOrder[]>(`/restaurants/${clientId}/delivery-orders`));
+        setOrders([]);
+        setTableAccounts([]);
+        return;
+      }
+      if (effectiveRole === "admin") {
+        const [nextOrders, nextNotifications] = await Promise.all([
+          api<RestaurantOrder[]>(`/restaurants/${clientId}/orders${panelQuery}`),
+          api<DeliveryNotification[]>(`/restaurants/${clientId}/delivery-notifications`),
+        ]);
+        setOrders(nextOrders);
+        setDeliveryNotifications(nextNotifications);
+      } else {
+        setOrders(await api<RestaurantOrder[]>(`/restaurants/${clientId}/orders${panelQuery}`));
+      }
+      setTableAccounts([]);
+    })();
+    liveRequestRef.current = request;
+    try {
+      await request;
+    } finally {
+      if (liveRequestRef.current === request) liveRequestRef.current = null;
+    }
+  }, [panelQuery]);
+
   async function load(clientId: string) {
     const me = await api<User>("/auth/me");
     setIsVendiqAdmin(me.is_vendiq_admin);
@@ -127,29 +173,7 @@ export default function OrdersPage() {
     setUserId(me.id);
     const nextMenu = await api<RestaurantMenuCategory[]>(`/restaurants/${clientId}/menu`);
     setMenu(nextMenu);
-    if (effectiveRole === "waiter") {
-      setTableAccounts(await api<RestaurantTableAccount[]>(`/restaurants/${clientId}/table-accounts${panelQuery}`));
-      setOrders([]);
-      return;
-    }
-    if (effectiveRole === "cashier") {
-      const [nextOrders, nextTableAccounts] = await Promise.all([
-        api<RestaurantOrder[]>(`/restaurants/${clientId}/orders${panelQuery}`),
-        api<RestaurantTableAccount[]>(`/restaurants/${clientId}/table-accounts${panelQuery}`),
-      ]);
-      setOrders(nextOrders);
-      setTableAccounts(nextTableAccounts);
-      return;
-    }
-    if (effectiveRole === "delivery") {
-      setDeliveryOrders(await api<DeliveryOrder[]>(`/restaurants/${clientId}/delivery-orders`));
-      setOrders([]);
-      setTableAccounts([]);
-      return;
-    }
-    if (effectiveRole === "admin") setDeliveryNotifications(await api<DeliveryNotification[]>(`/restaurants/${clientId}/delivery-notifications`));
-    setOrders(await api<RestaurantOrder[]>(`/restaurants/${clientId}/orders${panelQuery}`));
-    setTableAccounts([]);
+    await loadLiveData(clientId, effectiveRole);
   }
 
   useEffect(() => {
@@ -165,18 +189,43 @@ export default function OrdersPage() {
     }).catch((reason) => setError(messageFrom(reason)));
   }, [params]);
 
-  async function refresh() { if (client) await load(client.id); }
+  useEffect(() => { savingRef.current = saving; }, [saving]);
+
+  function setOperationSaving(value: boolean) {
+    savingRef.current = value;
+    setSaving(value);
+  }
+
+  useEffect(() => {
+    if (!client?.id || !role) return;
+    const poller = createVisiblePoller({
+      run: () => savingRef.current ? undefined : loadLiveData(client.id, role),
+      onError: (reason) => setError((current) => current || messageFrom(reason)),
+    });
+    poller.start();
+    return () => poller.stop();
+  }, [client?.id, loadLiveData, role]);
+
+  async function refresh() {
+    if (!client || !role) return;
+    // If a poll started just before an action, let that read finish and then
+    // force a fresh read so stale pre-action data cannot win the race.
+    if (liveRequestRef.current) {
+      try { await liveRequestRef.current; } catch { /* the fresh read below reports its own failure */ }
+    }
+    await loadLiveData(client.id, role);
+  }
   async function updateOrder(orderId: string, nextStatus: string) {
     if (!client) return;
-    setSaving(true); setError("");
-    try { await api(`/restaurants/${client.id}/orders/${orderId}/status`, { method: "PATCH", body: JSON.stringify({ status: nextStatus }) }); await refresh(); } catch (reason) { setError(messageFrom(reason)); } finally { setSaving(false); }
+    setOperationSaving(true); setError("");
+    try { await api(`/restaurants/${client.id}/orders/${orderId}/status`, { method: "PATCH", body: JSON.stringify({ status: nextStatus }) }); await refresh(); } catch (reason) { setError(messageFrom(reason)); } finally { setOperationSaving(false); }
   }
   async function retryDeliveryNotification(orderId: string) {
     if (!client || saving) return;
-    setSaving(true); setError("");
+    setOperationSaving(true); setError("");
     try { await api(`/restaurants/${client.id}/orders/${orderId}/delivery-notification/retry`, { method: "POST" }); await refresh(); }
     catch (reason) { setError(messageFrom(reason)); }
-    finally { setSaving(false); }
+    finally { setOperationSaving(false); }
   }
   function pay(order: RestaurantOrder, total: number | string = order.total, tableNumber = order.table_number || "Sin mesa") {
     setPaymentError("");
@@ -190,30 +239,30 @@ export default function OrdersPage() {
   }
   async function confirmPayment() {
     if (!client || !paymentDialog || !paymentMethod || saving) return;
-    setSaving(true);
+    setOperationSaving(true);
     setPaymentError("");
     try {
       await api(`/restaurants/${client.id}/orders/${paymentDialog.order.id}/payment`, { method: "POST", body: JSON.stringify({ payment_method: paymentMethod }) });
     } catch (reason) {
       setPaymentError(messageFrom(reason));
-      setSaving(false);
+      setOperationSaving(false);
       return;
     }
     setPaymentDialog(null);
     setPaymentMethod(null);
     setPaymentError("");
-    try { await refresh(); } catch (reason) { setError(messageFrom(reason)); } finally { setSaving(false); }
+    try { await refresh(); } catch (reason) { setError(messageFrom(reason)); } finally { setOperationSaving(false); }
   }
   async function decideRestaurantPayment(order: RestaurantOrder, decision: "confirm" | "reject") {
     if (!client || saving || role !== "admin") return;
-    setSaving(true); setError("");
+    setOperationSaving(true); setError("");
     try {
       await api(`/restaurants/${client.id}/orders/${order.id}/payment${decision === "reject" ? "/reject" : ""}`, {
         method: "POST",
         body: JSON.stringify(decision === "reject" ? { reason: "Comprobante no confirmado por el administrador" } : {}),
       });
       await refresh();
-    } catch (reason) { setError(messageFrom(reason)); } finally { setSaving(false); }
+    } catch (reason) { setError(messageFrom(reason)); } finally { setOperationSaving(false); }
   }
   function addLine() {
     if (!selectedProduct || quantity < 1) return;
@@ -222,8 +271,8 @@ export default function OrdersPage() {
   }
   async function createWaiterOrder() {
     if (!client || !table.trim() || !cart.length) return;
-    setSaving(true); setError("");
-    try { await api(`/restaurants/${client.id}/orders`, { method: "POST", body: JSON.stringify({ table_number: table.trim(), items: cart, idempotency_key: `ui-${Date.now()}-${Math.random()}` }) }); setCart([]); await refresh(); } catch (reason) { setError(messageFrom(reason)); } finally { setSaving(false); }
+    setOperationSaving(true); setError("");
+    try { await api(`/restaurants/${client.id}/orders`, { method: "POST", body: JSON.stringify({ table_number: table.trim(), items: cart, idempotency_key: `ui-${crypto.randomUUID()}` }) }); setCart([]); await refresh(); } catch (reason) { setError(messageFrom(reason)); } finally { setOperationSaving(false); }
   }
   async function editItem(order: RestaurantOrder, item: RestaurantOrderItem) {
     if (!client || !canEdit(order)) return;

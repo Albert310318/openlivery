@@ -43,8 +43,10 @@ HTTP_TOOL = {
 }
 
 
-def test_http_tool_crud_and_validation(authenticated_client: TestClient):
-    client = authenticated_client
+def test_http_tool_crud_and_validation(global_admin_client: TestClient):
+    # Creating a separate company is an AYV-global-admin operation.  The
+    # fixture creates that elevated identity only inside the isolated test DB.
+    client = global_admin_client
     agent_id = _setup_agent(client)
 
     created = client.post(f"/api/agents/{agent_id}/tools", json=HTTP_TOOL)

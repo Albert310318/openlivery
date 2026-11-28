@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from ..config import is_local_development
 from ..database import get_db
-from ..deps import get_current_user
+from ..deps import get_current_user, is_stationery_user
 from ..models import Agent, Client, User
 from ..models_restaurant import (
     DeliveryZone,
@@ -76,6 +76,8 @@ def _normalize_delivery_whatsapp(value: str | None) -> str | None:
 
 
 def _client(db: Session, user: User, client_id: uuid.UUID, *, allow_operational: bool = False) -> Client:
+    if is_stationery_user(user):
+        raise HTTPException(status_code=404, detail="Restaurant client not found")
     query = select(Client).where(Client.id == client_id)
     if not user.is_vendiq_admin:
         assigned_id = getattr(user, "restaurant_client_id", None)

@@ -44,7 +44,24 @@ async def _execute(
 
 def _record(metadata: list[dict], name: str, args: dict, result: str, is_error: bool) -> None:
     preview = result[:RESULT_PREVIEW_CHARS] + ("…" if len(result) > RESULT_PREVIEW_CHARS else "")
-    metadata.append({"name": name, "arguments": args, "result_preview": preview, "is_error": is_error})
+    record = {"name": name, "arguments": args, "result_preview": preview, "is_error": is_error}
+    # Keep only the small, server-calculated portion needed to render a
+    # preliminary stationery quote on the next layer.  A quote can contain
+    # pending selections and still has valid priced lines and a valid partial
+    # total; do not make the renderer fall back to model-generated amounts.
+    if name == "consultar_catalogo_papeleria" and not is_error:
+        try:
+            quote = json.loads(result)
+        except (TypeError, ValueError):
+            quote = None
+        if isinstance(quote, dict) and quote.get("kind") == "preliminary_stationery_quote":
+            record["stationery_quote"] = {
+                "lines": quote.get("lines", []),
+                "total": quote.get("total"),
+                "quote_ready": bool(quote.get("quote_ready")),
+                "requires_seller_review": bool(quote.get("requires_seller_review")),
+            }
+    metadata.append(record)
 
 
 async def anthropic_tool_loop(

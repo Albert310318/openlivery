@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..database import get_db
-from ..deps import get_current_user
+from ..deps import get_current_user, restrict_to_stationery_clients
 from ..models import Agent, Client, User, WhatsAppCloudChannel, new_public_id, now_utc
 from ..schemas_whatsapp_cloud import WhatsAppCloudChannelOut, WhatsAppCloudChannelUpdate
 from ..security import decrypt_secret, encrypt_secret
@@ -21,6 +21,7 @@ def _channel_for_user(db: Session, user: User, client_id: uuid.UUID) -> WhatsApp
         WhatsAppCloudChannel.client_id == client_id,
         WhatsAppCloudChannel.agency_id == user.agency_id,
     )
+    query = restrict_to_stationery_clients(query, WhatsAppCloudChannel.client_id, user)
     if not user.is_vendiq_admin and getattr(user, "restaurant_client_id", None):
         query = query.where(WhatsAppCloudChannel.client_id == user.restaurant_client_id)
     channel = db.scalar(query)
@@ -67,6 +68,7 @@ def configure_channel(
     user: User = Depends(get_current_user),
 ):
     client_query = select(Client).where(Client.id == client_id, Client.agency_id == user.agency_id)
+    client_query = restrict_to_stationery_clients(client_query, Client.id, user)
     if not user.is_vendiq_admin and getattr(user, "restaurant_client_id", None):
         client_query = client_query.where(Client.id == user.restaurant_client_id)
     client = db.scalar(client_query)
@@ -76,12 +78,14 @@ def configure_channel(
             Agent.id == payload.agent_id,
             Agent.client_id == client.id,
             Agent.agency_id == user.agency_id,
-        )
+            Agent.is_active.is_(True),
+    )
+    agent_query = restrict_to_stationery_clients(agent_query, Agent.client_id, user)
     if not user.is_vendiq_admin and getattr(user, "restaurant_client_id", None):
         agent_query = agent_query.where(Agent.client_id == user.restaurant_client_id)
     agent = db.scalar(agent_query)
     if not agent:
-        raise HTTPException(status_code=400, detail="Select an agent that belongs to this client")
+        raise HTTPException(status_code=400, detail="Select an active agent that belongs to this client")
     channel = db.scalar(select(WhatsAppCloudChannel).where(WhatsAppCloudChannel.client_id == client.id))
     if not channel:
         channel = WhatsAppCloudChannel(

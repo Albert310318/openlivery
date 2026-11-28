@@ -1,4 +1,6 @@
 import { subscriptions } from "./dicts/subscriptions";
+import { reports } from "./dicts/reports";
+import { social } from "./dicts/social";
 import type { Dictionary } from "./en";
 import { core } from "./dicts/core";
 import { home } from "./dicts/home";
@@ -29,4 +31,6 @@ export const es: Dictionary = {
   leads: leads.es,
   orders: orders.es,
   subscriptions: subscriptions.es,
+  reports: reports.es,
+  social: social.es,
 };

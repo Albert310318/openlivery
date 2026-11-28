@@ -32,13 +32,17 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     return new Promise<T>(() => {}); // never resolves; the page is navigating away
   }
   if (!response.ok) {
-    let message = "An unexpected error occurred";
+    let message = "No se pudo completar la solicitud. Revisa los datos e inténtalo nuevamente.";
     try {
       const data = await response.json();
       if (typeof data.detail === "string") {
         message = data.detail;
+      } else if (data.detail && typeof data.detail === "object" && !Array.isArray(data.detail) && typeof data.detail.message === "string") {
+        message = data.detail.message;
       } else if (Array.isArray(data.detail) && typeof data.detail[0]?.msg === "string") {
         message = `Revisa los campos del formulario: ${data.detail[0].msg}`;
+      } else if (typeof data.message === "string") {
+        message = data.message;
       }
     } catch {}
     throw new ApiError(message, response.status, Number(response.headers.get("Retry-After")) || undefined);
@@ -48,5 +52,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 }
 
 export function messageFrom(error: unknown): string {
-  return error instanceof Error ? error.message : "An unexpected error occurred";
+  return error instanceof Error && error.message
+    ? error.message
+    : "No se pudo completar la solicitud. Inténtalo nuevamente.";
 }

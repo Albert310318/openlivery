@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..database import get_db
-from ..deps import get_current_user
+from ..deps import get_current_user, restrict_to_stationery_clients, stationery_client_ids
 from ..models import Client, User, new_domain_token
 from ..schemas import ClientCreate, ClientDomainOut, ClientDomainSet, ClientOut, ClientPortalUpdate, ClientUpdate
 from ..security import hash_password
@@ -35,7 +35,7 @@ def _client(db: Session, user: User, client_id: uuid.UUID) -> Client:
         current = _current_client(db, user)
         if not current or current.id != client_id:
             raise HTTPException(status_code=404, detail="Client not found")
-        query = query.where(Client.agency_id == user.agency_id)
+        query = restrict_to_stationery_clients(query.where(Client.agency_id == user.agency_id), Client.id, user)
     client = db.scalar(query)
     if not client:
         raise HTTPException(status_code=404, detail="Client not found")
@@ -48,6 +48,13 @@ def _require_vendiq_admin(user: User) -> None:
 
 
 def _current_client(db: Session, user: User) -> Client | None:
+    ids = stationery_client_ids(user)
+    if ids:
+        return db.scalar(
+            select(Client).options(selectinload(Client.agents)).where(
+                Client.id.in_(ids), Client.agency_id == user.agency_id,
+            ).order_by(Client.created_at.asc())
+        )
     assigned_id = getattr(user, "restaurant_client_id", None)
     if assigned_id:
         assigned = db.scalar(
@@ -79,6 +86,13 @@ def list_clients(db: Session = Depends(get_db), user: User = Depends(get_current
     # A Pyme is scoped to its single company. Keep the endpoint compatible for
     # existing callers, but never expose sibling companies in the same agency.
     if not user.is_vendiq_admin:
+        ids = stationery_client_ids(user)
+        if ids:
+            return list(db.scalars(
+                select(Client).options(selectinload(Client.agents)).where(
+                    Client.id.in_(ids), Client.agency_id == user.agency_id,
+                ).order_by(Client.created_at.asc())
+            ).all())
         client = _current_client(db, user)
         return [client] if client else []
     return db.scalars(

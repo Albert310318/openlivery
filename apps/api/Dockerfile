@@ -19,6 +19,7 @@ COPY alembic.ini ./alembic.ini
 COPY migrations ./migrations
 COPY app ./app
 COPY tests ./tests
+COPY stationery_tests ./stationery_tests
 
 RUN mkdir -p /app/backend/storage \
     && chown -R openlivery:openlivery /app

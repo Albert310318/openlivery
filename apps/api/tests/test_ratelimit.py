@@ -9,8 +9,13 @@ def _request(headers=None, host="1.2.3.4"):
 
 
 def test_client_ip_prefers_forwarded_for():
-    request = _request(headers={"x-forwarded-for": "9.9.9.9, 10.0.0.1"})
+    request = _request(headers={"x-forwarded-for": "9.9.9.9, 10.0.0.1"}, host="127.0.0.1")
     assert client_ip(request) == "9.9.9.9"
+
+
+def test_client_ip_ignores_forwarded_for_from_untrusted_peer():
+    request = _request(headers={"x-forwarded-for": "9.9.9.9"}, host="203.0.113.8")
+    assert client_ip(request) == "203.0.113.8"
 
 
 def test_client_ip_falls_back_to_peer():
@@ -31,10 +36,12 @@ def test_login_rate_limit_returns_429(client, monkeypatch):
     config.get_settings.cache_clear()
     login_rate_limit._hits.clear()
     try:
-        creds = {"email": "nobody@example.com", "password": "wrong-password"}
-        for _ in range(10):
+        # Vary the account so this test isolates the broader per-IP limiter;
+        # repeated failures for one account are intentionally blocked earlier.
+        for index in range(10):
+            creds = {"email": f"nobody-{index}@example.com", "password": "wrong-password"}
             assert client.post("/api/auth/login", json=creds).status_code == 401
-        blocked = client.post("/api/auth/login", json=creds)
+        blocked = client.post("/api/auth/login", json={"email": "last@example.com", "password": "wrong-password"})
         assert blocked.status_code == 429
         assert "Retry-After" in blocked.headers
     finally:

@@ -1,13 +1,14 @@
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..config import get_settings, is_local_development
 from ..database import get_db
 from ..deps import get_current_user
-from ..models import Agency, Client, User
+from ..models import Agency, Client, LegalDocumentVersion, User, UserLegalAcceptance
 from ..models_restaurant import RestaurantStaff
-from ..ratelimit import login_rate_limit, portal_verification_rate_limit
+from ..models_stationery_access import StationeryClientAdmin
+from ..ratelimit import login_failure_limit, login_rate_limit, portal_verification_rate_limit
 from ..schemas import (
     LoginRequest,
     PasswordRecoveryRequest,
@@ -88,6 +89,8 @@ def _registration_open(db: Session) -> bool:
 def _restaurant_redirect(db: Session, user: User) -> str:
     if user.is_vendiq_admin:
         return "/"
+    if db.scalar(select(StationeryClientAdmin.client_id).where(StationeryClientAdmin.user_id == user.id)):
+        return "/"
     assignment = db.execute(
         select(Client.id, RestaurantStaff.role)
         .join(RestaurantStaff, RestaurantStaff.client_id == Client.id)
@@ -147,6 +150,23 @@ def register(payload: RegisterRequest, response: Response, db: Session = Depends
         raise HTTPException(status_code=409, detail="A user with that email already exists")
     if db.scalar(select(Client.id).where(func.lower(Client.portal_email) == email)):
         raise HTTPException(status_code=409, detail="That email is already assigned to a client portal")
+    published_terms = db.scalar(select(LegalDocumentVersion).where(
+        LegalDocumentVersion.document_type == "terms",
+        LegalDocumentVersion.status == "published",
+    ).order_by(LegalDocumentVersion.effective_at.desc()))
+    published_privacy = db.scalar(select(LegalDocumentVersion).where(
+        LegalDocumentVersion.document_type == "privacy",
+        LegalDocumentVersion.status == "published",
+    ).order_by(LegalDocumentVersion.effective_at.desc()))
+    acceptance_required = bool(published_terms and published_privacy)
+    if acceptance_required and not payload.legal_accepted:
+        raise HTTPException(status_code=422, detail="You must accept the current Terms and acknowledge the Privacy Policy")
+    if acceptance_required and (
+        payload.terms_version != published_terms.version or payload.privacy_version != published_privacy.version
+    ):
+        raise HTTPException(status_code=409, detail="The legal documents changed; review the current versions")
+    if not acceptance_required and payload.legal_accepted:
+        raise HTTPException(status_code=409, detail="Legal documents are still drafts; no acceptance can be recorded")
     try:
         whatsapp = normalize_phone(payload.whatsapp)
     except LeadCaptureError as exc:
@@ -176,6 +196,14 @@ def register(payload: RegisterRequest, response: Response, db: Session = Depends
             portal_enabled=False,
         )
     db.add_all([user, client])
+    db.flush()
+    if acceptance_required:
+        db.add(UserLegalAcceptance(
+            user_id=user.id,
+            agency_id=agency.id,
+            terms_document_id=published_terms.id,
+            privacy_document_id=published_privacy.id,
+        ))
     db.commit()
     db.refresh(user)
     # Keep the first-run local development flow usable without an SMTP server.
@@ -189,10 +217,14 @@ def register(payload: RegisterRequest, response: Response, db: Session = Depends
 
 
 @router.post("/login", response_model=UserOut | PortalVerificationPending, dependencies=[Depends(login_rate_limit)])
-def login(payload: LoginRequest, response: Response, db: Session = Depends(get_db)):
+def login(payload: LoginRequest, response: Response, request: Request, db: Session = Depends(get_db)):
+    failure_key = login_failure_limit.key(request, payload.email)
+    login_failure_limit.assert_allowed(failure_key)
     user = db.scalar(select(User).where(User.email == payload.email.lower()))
     if not user or not verify_password(payload.password, user.password_hash):
+        login_failure_limit.failure(failure_key)
         raise HTTPException(status_code=401, detail="Incorrect email or password")
+    login_failure_limit.success(failure_key)
     pending_client = db.scalar(select(Client).where(
         Client.agency_id == user.agency_id,
         func.lower(Client.portal_email) == user.email,
@@ -208,8 +240,10 @@ def login(payload: LoginRequest, response: Response, db: Session = Depends(get_d
 
 
 @router.post("/unified-login", response_model=UnifiedLoginOut | PortalVerificationPending, dependencies=[Depends(login_rate_limit)])
-def unified_login(payload: LoginRequest, response: Response, db: Session = Depends(get_db)):
+def unified_login(payload: LoginRequest, response: Response, request: Request, db: Session = Depends(get_db)):
     email = payload.email.lower()
+    failure_key = login_failure_limit.key(request, email)
+    login_failure_limit.assert_allowed(failure_key)
     user = db.scalar(select(User).where(User.email == email))
     portal_clients = db.scalars(select(Client).where(
         func.lower(Client.portal_email) == email,
@@ -217,9 +251,11 @@ def unified_login(payload: LoginRequest, response: Response, db: Session = Depen
     ).with_for_update()).all()
 
     if len(portal_clients) > 1 or (user and portal_clients):
+        login_failure_limit.failure(failure_key)
         raise HTTPException(status_code=401, detail="Incorrect email or password")
 
     if user and verify_password(payload.password, user.password_hash):
+        login_failure_limit.success(failure_key)
         pending_client = db.scalar(select(Client).where(
             Client.agency_id == user.agency_id,
             func.lower(Client.portal_email) == email,
@@ -236,11 +272,13 @@ def unified_login(payload: LoginRequest, response: Response, db: Session = Depen
     if len(portal_clients) == 1:
         client = portal_clients[0]
         if client.portal_enabled and client.portal_password_hash and verify_password(payload.password, client.portal_password_hash):
+            login_failure_limit.success(failure_key)
             if not client.portal_email_verified_at:
                 return pending_session(response, client)
             _set_portal_session_cookie(response, client)
             return {"principal_type": "portal", "redirect_to": f"/portal/{client.portal_slug}"}
 
+    login_failure_limit.failure(failure_key)
     raise HTTPException(status_code=401, detail="Incorrect email or password")
 
 

@@ -7,6 +7,7 @@ taken over. The caller is responsible for actually delivering the reply.
 """
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -23,6 +24,15 @@ from .media import describe_image, transcribe_audio
 from .payment_reviews import attach_payment_receipt
 from .providers import resolve_agent_credentials, resolve_provider_credentials
 from .restaurant import is_restaurant_client
+from .stationery_access import authorize_stationery_inbound_sender
+from .stationery_quotation_collection import StationeryCollectionError, collect_inbound_evidence
+from .stationery_quotation_conversation import handle_stationery_text, requests_public_quote_link
+from .stationery_public_review import correct_public_line, review_summary
+from .stationery_public_notification import notify_public_request
+from ..models_stationery_quotations import StationeryQuotation
+from ..config import get_settings
+from ..security import stationery_quote_path
+from .stationery_quotation_delivery import WhatsAppDocumentAdapter
 from .subscriptions import prepare_activation_delivery
 from .tools import run_completion
 from .usage import record_usage
@@ -43,6 +53,9 @@ class InboundMessage:
     media_kind: str | None = None
     media_bytes: bytes | None = None
     media_mime: str | None = None
+    media_filename: str | None = None
+    # Informational only.  Authorization always uses the transport sender.
+    is_forwarded: bool = False
 
 
 @dataclass
@@ -91,7 +104,34 @@ def _with_lucia_session_intro(text: str, should_introduce: bool) -> str:
 
 
 def _media_placeholder(kind: str) -> str:
-    return "[El cliente envió una imagen]" if kind == "image" else "[El cliente envió una nota de voz]"
+    if kind == "image":
+        return "[El cliente envió una imagen]"
+    if kind == "document":
+        return "[El cliente envió un documento]"
+    return "[El cliente envió una nota de voz]"
+
+
+def stationery_inbound_is_rejected(db: Session, channel, inbound: InboundMessage) -> bool:
+    """Fail closed for stationery before any conversation or content work."""
+
+    authorization = authorize_stationery_inbound_sender(
+        db,
+        channel.client_id,
+        external_chat_id=inbound.external_chat_id,
+        trusted_sender_jid=inbound.trusted_sender_jid,
+    )
+    return authorization.is_stationery_client and authorization.seller is None
+
+
+def assigned_channel_agent(db: Session, channel) -> Agent | None:
+    """Return the channel's own active tenant agent, never a client fallback."""
+
+    return db.scalar(select(Agent).where(
+        Agent.id == channel.agent_id,
+        Agent.client_id == channel.client_id,
+        Agent.agency_id == channel.agency_id,
+        Agent.is_active.is_(True),
+    ))
 
 
 async def _inbound_content(db: Session, agent: Agent, inbound: InboundMessage) -> str:
@@ -134,6 +174,7 @@ async def process_inbound(
     conversation_channel: str,
     channel_fk_field: str,
     activation_channel: str | None = None,
+    stationery_document_adapter: WhatsAppDocumentAdapter | None = None,
 ) -> InboundResult:
     """Run the shared pipeline for one inbound message.
 
@@ -141,6 +182,84 @@ async def process_inbound(
     same fields used here. ``conversation_channel`` and ``channel_fk_field``
     select the Conversation channel label and FK column for the caller.
     """
+    agent = assigned_channel_agent(db, channel)
+    if agent is None:
+        logger.warning("Rejected inbound message for unavailable assigned channel agent")
+        return InboundResult(accepted=False, mode="assigned_agent_unavailable")
+
+    stationery_authorization = authorize_stationery_inbound_sender(
+        db,
+        channel.client_id,
+        external_chat_id=inbound.external_chat_id,
+        trusted_sender_jid=inbound.trusted_sender_jid,
+    )
+    if stationery_authorization.is_stationery_client and stationery_authorization.seller is None:
+        # Do not create a conversation/message, retrieve media, invoke an AI
+        # provider, or prepare an outbound delivery for an unauthorized sender.
+        logger.warning("Rejected unauthorized stationery inbound message")
+        return InboundResult(accepted=False, mode="stationery_unauthorized")
+
+    if stationery_authorization.is_stationery_client:
+        seller = stationery_authorization.seller
+        # Best-effort retry for requests retained while this seller's channel was disconnected.
+        pending = db.scalar(select(StationeryQuotation.id).where(StationeryQuotation.client_id == channel.client_id, StationeryQuotation.seller_id == seller.id, StationeryQuotation.status == "review").order_by(StationeryQuotation.created_at).limit(1))
+        if pending:
+            try: await notify_public_request(db, client_id=channel.client_id, quotation_id=pending)
+            except Exception: db.rollback()
+        review = re.fullmatch(r"\s*REVISAR\s+(MV-[0-9A-Fa-f]{8})\s*", inbound.text or "", re.I)
+        correction = re.fullmatch(r"\s*CORREGIR\s+(MV-[0-9A-Fa-f]{8})\s+(\d+)\s+(CODIGO|CANTIDAD|PRESENTACION)\s+(.+?)\s*", inbound.text or "", re.I)
+        if review or correction:
+            if review:
+                reply = review_summary(db, channel.client_id, seller.id, review.group(1))
+            else:
+                reply = correct_public_line(db, channel.client_id, seller.id, correction.group(1), int(correction.group(2)), correction.group(3), correction.group(4))
+            db.commit()
+            return InboundResult(accepted=True, reply=reply, mode="stationery_public_review")
+        # This is not quotation evidence. Authorization above binds the trusted
+        # sender to exactly one active seller before their own link is returned.
+        if not inbound.media_kind and requests_public_quote_link(inbound.text):
+            seller = stationery_authorization.seller
+            path = stationery_quote_path(str(seller.id), str(channel.client_id))
+            return InboundResult(accepted=True, reply=f"Este es tu enlace personal para clientes: {get_settings().frontend_url.rstrip('/')}{path}", mode="stationery_quote_link")
+        # Stage 3 ends here for Papelería: it records only authenticated
+        # evidence.  OCR, catalog matching, commercial replies and delivery
+        # remain deliberately deferred to later stages.
+        try:
+            collected = collect_inbound_evidence(
+                db,
+                client_id=channel.client_id,
+                seller_id=stationery_authorization.seller.id,
+                agent_id=agent.id,
+                channel_key=f"{conversation_channel}:{channel.id}",
+                external_message_id=inbound.external_message_id,
+                text=inbound.text,
+                media_kind=inbound.media_kind,
+                media_data=inbound.media_bytes,
+                media_mime=inbound.media_mime,
+                media_filename=inbound.media_filename,
+                received_at=inbound.message_timestamp,
+            )
+            db.commit()
+        except StationeryCollectionError:
+            db.rollback()
+            return InboundResult(accepted=False, mode="stationery_collection_unavailable")
+        reply = None
+        # Once LISTO/COTIZAR closed collection, subsequent authenticated text
+        # belongs to the same quotation even though it is not new evidence.
+        # Do not replay an inbound message that collection marked as duplicate.
+        if (
+            collected.quotation_id
+            and not inbound.media_kind
+            and collected.mode != "duplicate"
+        ):
+            reply = await handle_stationery_text(
+                db, client_id=channel.client_id, seller_id=stationery_authorization.seller.id,
+                quotation_id=collected.quotation_id, text=inbound.text,
+                channel_key=f"{conversation_channel}:{channel.id}", adapter=stationery_document_adapter,
+            )
+            db.commit()
+        return InboundResult(accepted=collected.accepted, reply=reply, mode=f"stationery_{collected.mode}")
+
     fk_column = getattr(Conversation, channel_fk_field)
     received_at = now_utc()
 
@@ -164,7 +283,7 @@ async def process_inbound(
         )
     )
     is_new_conversation = conversation is None
-    new_lucia_session = _starts_new_lucia_session(conversation, channel.agent, received_at)
+    new_lucia_session = _starts_new_lucia_session(conversation, agent, received_at)
     if not conversation:
         title = (inbound.sender_name or inbound.external_chat_id.split("@")[0])[:240]
         conversation = Conversation(
@@ -182,7 +301,7 @@ async def process_inbound(
     elif inbound.sender_name:
         conversation.contact_name = inbound.sender_name
 
-    content = await _inbound_content(db, channel.agent, inbound)
+    content = await _inbound_content(db, agent, inbound)
     if inbound.media_kind == "image" and inbound.media_bytes:
         attach_payment_receipt(
             db,
@@ -218,7 +337,7 @@ async def process_inbound(
         conversation,
         trusted_sender_jid=inbound.trusted_sender_jid,
     )
-    restaurant_mode = is_restaurant_client(channel.agent.client)
+    restaurant_mode = is_restaurant_client(agent.client)
     if not restaurant_mode:
         try:
             ensure_whatsapp_contact_lead(db, lead_context)
@@ -230,7 +349,6 @@ async def process_inbound(
     if conversation.mode == "human":
         return InboundResult(accepted=True, conversation_id=conversation.id, mode="human")
 
-    agent = channel.agent
     credentials = resolve_agent_credentials(db, agent)
     if not agent.is_active or not credentials or not agent.model.strip():
         channel.last_error = "A message was received, but the assigned agent is not ready (model or provider key missing)."

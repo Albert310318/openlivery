@@ -10,6 +10,7 @@ import { PortalEmailVerification, type VerificationPending } from "@/components/
 import { Alert } from "@/components/ui";
 import { BrandLogo } from "@/components/brand";
 import { restaurantAwareRedirect } from "@/lib/auth-navigation";
+import { LegalFooter } from "@/components/legal-footer";
 
 type LoginResult = { principal_type: "admin" | "portal"; redirect_to: string };
 
@@ -87,6 +88,7 @@ export default function LoginPage() {
           </div>}
         </section>
       </div>
+      <LegalFooter />
     </main>
   );
 }

@@ -5,7 +5,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from ..database import get_db
-from ..deps import get_current_user
+from ..deps import get_current_user, restrict_to_stationery_clients
 from ..models import Agent, Conversation, LeadConversation, Message, User, now_utc
 from ..schemas import (
     ConversationCreate,
@@ -19,6 +19,7 @@ from ..services.tools import run_completion
 from ..services.knowledge import build_system_prompt, retrieve_knowledge
 from ..services.leads import lead_context_from_conversation
 from ..services.media import describe_image, transcribe_audio
+from ..services.file_validation import verified_image_mime
 from ..services.payment_reviews import attach_payment_receipt
 from ..services.providers import resolve_agent_credentials, resolve_provider_credentials
 from ..services.usage import record_usage
@@ -44,6 +45,7 @@ def _conversation(db: Session, user: User, conversation_id: uuid.UUID) -> Conver
     )
     if not user.is_vendiq_admin:
         query = query.where(Conversation.agency_id == user.agency_id)
+        query = restrict_to_stationery_clients(query, Conversation.client_id, user)
         if getattr(user, "restaurant_client_id", None):
             query = query.where(Conversation.client_id == user.restaurant_client_id)
     conversation = db.scalar(query)
@@ -62,6 +64,7 @@ def list_conversations(
     query = select(Conversation)
     if not user.is_vendiq_admin:
         query = query.where(Conversation.agency_id == user.agency_id)
+        query = restrict_to_stationery_clients(query, Conversation.client_id, user)
         if getattr(user, "restaurant_client_id", None):
             query = query.where(Conversation.client_id == user.restaurant_client_id)
     if agent_id:
@@ -113,6 +116,7 @@ def inbox(
     )
     if not user.is_vendiq_admin:
         query = query.where(Conversation.agency_id == user.agency_id)
+        query = restrict_to_stationery_clients(query, Conversation.client_id, user)
     if agent_id:
         query = query.where(Conversation.agent_id == agent_id)
     if client_id:
@@ -157,6 +161,7 @@ def create_conversation(payload: ConversationCreate, db: Session = Depends(get_d
     agent_query = select(Agent).where(Agent.id == payload.agent_id)
     if not user.is_vendiq_admin:
         agent_query = agent_query.where(Agent.agency_id == user.agency_id)
+        agent_query = restrict_to_stationery_clients(agent_query, Agent.client_id, user)
         if getattr(user, "restaurant_client_id", None):
             agent_query = agent_query.where(Agent.client_id == user.restaurant_client_id)
     agent = db.scalar(agent_query)
@@ -305,6 +310,12 @@ async def send_media_message(
     data = await file.read(MAX_MEDIA_BYTES + 1)
     if len(data) > MAX_MEDIA_BYTES:
         raise HTTPException(status_code=413, detail="The file is too large (20 MB max)")
+    if is_image:
+        content_type = verified_image_mime(
+            data,
+            content_type,
+            allowed={"image/jpeg", "image/png", "image/webp", "image/gif"},
+        )
     base_url, api_key = media_credentials
     caption = caption.strip()
 

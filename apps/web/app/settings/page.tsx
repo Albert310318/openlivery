@@ -9,6 +9,7 @@ import { api, messageFrom } from "@/lib/api";
 import { useT, type TranslateFn } from "@/lib/i18n";
 import { PROVIDERS } from "@/lib/providers";
 import type { Agency, Provider, ProviderTest } from "@/types";
+import { LegalAdminSettings } from "@/components/legal-admin-settings";
 
 export default function SettingsPage() {
   const t = useT();
@@ -67,6 +68,7 @@ export default function SettingsPage() {
         <ProviderKeyCard key={preset.id} preset={preset} state={providers.find((x) => x.provider === preset.id)} busy={busy} onSave={saveKey} onRemove={removeKey} t={t} />
       ))}
     </section>
+    <LegalAdminSettings />
   </div>;
 }
 

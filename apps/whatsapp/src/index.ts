@@ -24,7 +24,7 @@ async function body(request: IncomingMessage): Promise<Record<string, unknown>> 
   for await (const chunk of request) {
     const part = Buffer.from(chunk);
     length += part.length;
-    if (length > 100_000) throw new Error("Solicitud demasiado grande");
+    if (length > 28 * 1024 * 1024) throw new Error("Solicitud demasiado grande");
     chunks.push(part);
   }
   if (!chunks.length) return {};
@@ -36,7 +36,7 @@ const server = createServer(async (request, response) => {
     const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
     if (request.method === "GET" && url.pathname === "/health") return json(response, 200, { status: "ok" });
     if (request.headers["x-bridge-token"] !== bridgeToken) return json(response, 401, { error: "Invalid internal token" });
-    const match = url.pathname.match(/^\/channels\/([0-9a-f-]+)\/(connect|disconnect|send)$/i);
+    const match = url.pathname.match(/^\/channels\/([0-9a-f-]+)\/(connect|disconnect|send|send-document)$/i);
     if (!match) return json(response, 404, { error: "Route not found" });
     const channelId = match[1]!;
     const action = match[2]!;
@@ -50,6 +50,11 @@ const server = createServer(async (request, response) => {
       return json(response, 200, { ok: true });
     }
     const payload = await body(request);
+    if (action === "send-document") {
+      if (typeof payload.remote_jid !== "string" || typeof payload.data_base64 !== "string" || typeof payload.filename !== "string") return json(response, 400, { error: "Invalid document payload" });
+      const externalMessageId = await manager.sendDocument(channelId, payload.remote_jid, Buffer.from(payload.data_base64, "base64"), payload.filename, typeof payload.caption === "string" ? payload.caption : undefined);
+      return json(response, 200, { external_message_id: externalMessageId });
+    }
     if (typeof payload.remote_jid !== "string" || typeof payload.text !== "string" || !payload.text.trim()) {
       return json(response, 400, { error: "Invalid destination or message" });
     }

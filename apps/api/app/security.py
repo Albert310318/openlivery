@@ -53,6 +53,23 @@ def decode_portal_token(token: str) -> dict | None:
         return None
 
 
+def create_stationery_quote_token(seller_id: str, client_id: str) -> str:
+    """Stable signed entry point for one seller, without another token store."""
+    return jwt.encode({"seller_id": seller_id, "client_id": client_id, "type": "stationery_quote"}, get_settings().secret_key, algorithm="HS256")
+
+
+def stationery_quote_path(seller_id: str, client_id: str) -> str:
+    return f"/cotizacion/{create_stationery_quote_token(seller_id, client_id)}"
+
+
+def decode_stationery_quote_token(token: str) -> dict | None:
+    try:
+        payload = jwt.decode(token, get_settings().secret_key, algorithms=["HS256"])
+        return payload if payload.get("type") == "stationery_quote" else None
+    except jwt.PyJWTError:
+        return None
+
+
 def create_restaurant_staff_token(
     staff_id: str,
     client_id: str,

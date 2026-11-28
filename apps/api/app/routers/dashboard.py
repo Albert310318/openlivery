@@ -5,7 +5,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..deps import get_current_user
+from ..deps import get_current_user, stationery_client_ids
 from ..models import Agent, Client, Conversation, Lead, Message, UsageRecord, User, WhatsAppChannel, now_utc
 from ..schemas import DashboardMetrics, DashboardOut
 
@@ -15,7 +15,24 @@ LEAD_STATUSES = ("new", "qualified", "follow_up", "won", "lost")
 
 
 def _scope(stmt, column, user: User):
-    return stmt if user.is_vendiq_admin else stmt.where(column == user.agency_id)
+    if user.is_vendiq_admin:
+        return stmt
+    stmt = stmt.where(column == user.agency_id)
+    ids = stationery_client_ids(user)
+    if not ids:
+        return stmt
+    client_column = {
+        Client: Client.id,
+        Agent: Agent.client_id,
+        Conversation: Conversation.client_id,
+        Lead: Lead.client_id,
+        WhatsAppChannel: WhatsAppChannel.client_id,
+    }.get(column.class_)
+    if client_column is not None:
+        return stmt.where(client_column.in_(ids))
+    if column.class_ is UsageRecord:
+        return stmt.join(Agent, UsageRecord.agent_id == Agent.id).where(Agent.client_id.in_(ids))
+    return stmt
 
 
 @router.get("", response_model=DashboardOut)

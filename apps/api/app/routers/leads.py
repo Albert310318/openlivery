@@ -5,7 +5,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..database import get_db
-from ..deps import get_current_user
+from ..deps import get_current_user, restrict_to_stationery_clients
 from ..models import Lead, LeadConversation, User, now_utc
 from ..schemas_leads import (
     LeadConversationOut,
@@ -28,6 +28,7 @@ def _lead(db: Session, user: User, lead_id: uuid.UUID) -> Lead:
     )
     if not user.is_vendiq_admin:
         query = query.where(Lead.agency_id == user.agency_id)
+        query = restrict_to_stationery_clients(query, Lead.client_id, user)
         if getattr(user, "restaurant_client_id", None):
             query = query.where(Lead.client_id == user.restaurant_client_id)
     lead = db.scalar(query)
@@ -64,6 +65,7 @@ def list_leads(
     query = select(Lead)
     if not user.is_vendiq_admin:
         query = query.where(Lead.agency_id == user.agency_id)
+        query = restrict_to_stationery_clients(query, Lead.client_id, user)
         if getattr(user, "restaurant_client_id", None):
             query = query.where(Lead.client_id == user.restaurant_client_id)
     if client_id:

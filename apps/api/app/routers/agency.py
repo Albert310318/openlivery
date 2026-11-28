@@ -9,11 +9,12 @@ from ..deps import get_current_user
 from ..models import Agency, User
 from ..schemas import AgencyOut, AgencyUpdate
 from ..slugs import slugify
+from ..services.file_validation import verified_image_mime
 
 
 router = APIRouter(prefix="/agency", tags=["Agency"])
 MAX_LOGO_BYTES = 2 * 1024 * 1024
-ALLOWED_LOGO_TYPES = {"image/png", "image/jpeg", "image/webp", "image/svg+xml"}
+ALLOWED_LOGO_TYPES = {"image/png", "image/jpeg", "image/webp"}
 
 
 @router.get("", response_model=AgencyOut)
@@ -50,12 +51,13 @@ async def upload_logo(
     user: User = Depends(get_current_user),
 ):
     if file.content_type not in ALLOWED_LOGO_TYPES:
-        raise HTTPException(status_code=400, detail="Use a PNG, JPG, WebP or SVG logo")
+        raise HTTPException(status_code=400, detail="Use a PNG, JPG or WebP logo")
     data = await file.read(MAX_LOGO_BYTES + 1)
     if len(data) > MAX_LOGO_BYTES:
         raise HTTPException(status_code=413, detail="The logo exceeds the 2 MB limit")
+    mime = verified_image_mime(data, file.content_type, allowed=ALLOWED_LOGO_TYPES)
     user.agency.logo_data = data
-    user.agency.logo_mime = file.content_type
+    user.agency.logo_mime = mime
     db.commit()
     db.refresh(user.agency)
     return user.agency
