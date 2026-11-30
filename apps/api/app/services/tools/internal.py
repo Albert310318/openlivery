@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Literal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -108,7 +108,11 @@ class StationeryCatalogLookupLine(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    description: str = Field(min_length=1, max_length=500)
+    # A code is sufficient to address an existing durable line.  In
+    # particular, tool providers commonly serialize "elimina LAP-123" with
+    # an empty description.  Do not turn that into a schema error before the
+    # tenant-scoped draft can resolve the target.
+    description: str = Field(default="", max_length=500)
     quantity: int = Field(ge=1, le=100_000)
     code: str | None = Field(default=None, min_length=1, max_length=180)
     brand: str | None = Field(default=None, min_length=1, max_length=200)
@@ -123,6 +127,12 @@ class StationeryCatalogLookupLine(BaseModel):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @model_validator(mode="after")
+    def description_or_code_is_required(self):
+        if not self.description and not self.code:
+            raise ValueError("description or code is required")
+        return self
 
 
 class StationeryCatalogLookupInput(BaseModel):
@@ -635,6 +645,43 @@ def _stationery_same_family(left: str, right: str) -> bool:
     return any(a[:6] == b[:6] for a in left_tokens for b in right_tokens if len(a) >= 6 and len(b) >= 6)
 
 
+def _stationery_durable_target(
+    item: StationeryCatalogLookupLine,
+    existing: list[StationeryCatalogLookupLine],
+) -> StationeryCatalogLookupLine | None:
+    """Find one existing row for a directed edit without guessing a product.
+
+    Code is the strongest identity.  Description-only edits are supported only
+    when one durable description matches; an ambiguous reference is left
+    unresolved instead of becoming a new pending line.  The returned durable
+    identity deliberately retains its commercial presentation and quantity is
+    never used as an identity (``6 DOC`` is not ``72 DOC``).
+    """
+    candidates = existing
+    if item.code:
+        candidates = [row for row in candidates if row.code and row.code.casefold() == item.code.casefold()]
+    elif item.description:
+        wanted = normalize_search_text(item.description)
+        candidates = [
+            row for row in candidates
+            if normalize_search_text(row.description) == wanted
+            or _stationery_same_family(row.description, item.description)
+        ]
+    else:
+        return None
+    if item.presentation:
+        wanted_presentation = normalize_search_text(item.presentation)
+        presentation_matches = [
+            row for row in candidates
+            if normalize_search_text(row.presentation or "") == wanted_presentation
+        ]
+        # A natural-language alias ("docena") is canonicalized later.  Keep
+        # the uniquely identified durable row available for that step.
+        if len(presentation_matches) == 1:
+            candidates = presentation_matches
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _stationery_turn_count(text: str, presentation: str | None, fallback: int) -> int:
     """Keep commercial package count written by the user, never an LLM unit conversion."""
     normalized = normalize_search_text(text)
@@ -889,7 +936,7 @@ def _consult_stationery_catalog(
                 # first-turn description match may have no literal requested
                 # presentation (for example 24 pencils resolved as 2 DOC),
                 # but a later CONSERVAR must still identify that exact row.
-                presentation=stored.requested_presentation or stored.selected_presentation,
+                presentation=(stored.selected_presentation if stored.included_in_total and stored.selected_presentation else stored.requested_presentation or stored.selected_presentation),
             ))
 
     # Structured durable-state update for providers that serialize a DOC
@@ -937,6 +984,39 @@ def _consult_stationery_catalog(
         _stationery_canonical_item(db, context.client_id, item, turn_text)
         for item in payload.items
     ]
+    # Resolve directed edits against the durable row before merging.  This is
+    # what makes "cambia cuaderno rayado a 3" and "elimina LAP-123" work for
+    # pending as well as priced rows.  Reusing the durable identity prevents a
+    # description edit from being appended as a second pending request.
+    addressed_rows: list[StationeryCatalogLookupLine] = []
+    for item in incoming_rows:
+        if item.action not in {"modify", "remove"}:
+            addressed_rows.append(item)
+            continue
+        target = _stationery_durable_target(item, existing)
+        if target is None:
+            addressed_rows.append(item)
+            continue
+        # The presentation is an identity of a commercial line.  It may only
+        # be inherited when absent or already canonicalized to that same line;
+        # a request for a different presentation is not silently redirected.
+        if item.presentation and normalize_search_text(item.presentation) != normalize_search_text(target.presentation or ""):
+            requested = normalize_search_text(item.presentation)
+            stored = normalize_search_text(target.presentation or "")
+            package_alias = (
+                requested in {"caja", "cajita"}
+                and stored.startswith(("caja", "cajita", "cjt"))
+            )
+            if not (item.action == "remove" and package_alias):
+                addressed_rows.append(item)
+                continue
+        addressed_rows.append(item.model_copy(update={
+            "description": target.description,
+            "code": target.code,
+            "brand": target.brand,
+            "presentation": target.presentation,
+        }))
+    incoming_rows = addressed_rows
     # Provider arguments can carry physical units for an existing commercial
     # row.  Resolve only the unambiguous case from durable state: one DOC row,
     # exact multiple of 12, and no registered unit-sale presentation.  This
@@ -977,9 +1057,20 @@ def _consult_stationery_catalog(
         # are discarded after merging.  Do not discard it due to provider
         # punctuation/tokenization of an otherwise explicit SKU.
         coded_modify = item.action == "modify" and bool(item.code)
-        if item.action not in {"preserve", "remove"} and not coded_modify and not _stationery_item_is_in_current_turn(item, turn_text):
+        # Description-only edits can be inflected in natural language
+        # ("marcador" -> "marcadores").  Once they have resolved to exactly
+        # one tenant-scoped durable row above, they are as safe as a coded
+        # modification and must not be dropped by the replay guard.
+        durable_directed_operation = (
+            item.action in {"modify", "remove"}
+            and _stationery_durable_target(item, existing) is not None
+        )
+        if item.action not in {"preserve", "remove"} and not coded_modify and not durable_directed_operation and not _stationery_item_is_in_current_turn(item, turn_text):
             continue
-        rejection = _stationery_rejection_for_item(db, context.client_id, item)
+        rejection = (
+            None if item.action in {"remove", "preserve"}
+            else _stationery_rejection_for_item(db, context.client_id, item)
+        )
         if rejection is not None:
             rejected_requests.append(rejection)
             continue
@@ -1017,6 +1108,7 @@ def _consult_stationery_catalog(
     preserved_identities = {
         identity(item) for item in incoming_rows if item.action == "preserve"
     }
+    substituted_keys = set()
     merged: list[StationeryCatalogLookupLine] = []
     for item in existing:
         # CONSERVAR is an explicit server-side instruction: values already
@@ -1028,10 +1120,17 @@ def _consult_stationery_catalog(
             continue
         # SELECCIONAR replaces the corresponding unresolved line, rather than
         # appending a second SKU next to it.
-        if not item.code and selected_codes and any(
+        if not item.code and len(selected_codes) == 1 and any(
             _stationery_same_family(item.description, candidate.description)
+            and sum(
+                1 for row in existing
+                if not row.code and _stationery_same_family(
+                    row.description, candidate.description
+                )
+            ) == 1
             for candidate in incoming_rows if candidate.code in selected_codes
         ):
+            substituted_keys.add(identity(item)[:2])
             continue
         replacement = incoming.pop(identity(item), None)
         if replacement is None and item.code:
@@ -1048,7 +1147,9 @@ def _consult_stationery_catalog(
                 incoming.pop(key)
         if replacement is None:
             merged.append(item)
-        elif replacement.action not in {"remove", "preserve"}:
+        elif replacement.action == "preserve":
+            merged.append(item)
+        elif replacement.action != "remove":
             merged.append(replacement)
     # A removal cannot create a new product.  Every other explicit operation
     # is a server-validated add/update to this conversation's draft.
@@ -1105,10 +1206,16 @@ def _consult_stationery_catalog(
         return (code or (record.requested_description or "").casefold(), (record.selected_presentation or record.requested_presentation or "").casefold())
     records = {record_key(record): record for record in draft_record.lines}
     removed_keys = {identity(item)[:2] for item in incoming_rows if item.action == "remove"}
-    for key in removed_keys:
-        record = records.get(key)
-        if record is not None:
-            record.review_status = "removed"; record.included_in_total = False; record.subtotal = Decimal("0")
+    removed_keys.update(substituted_keys)
+    for record in draft_record.lines:
+        requested_key = (
+            (record.requested_code or record.selected_code or record.requested_description or "").casefold().strip(),
+            (record.requested_presentation or record.selected_presentation or "").casefold().strip(),
+        )
+        if requested_key in removed_keys or record_key(record) in removed_keys:
+            record.review_status = "removed"
+            record.included_in_total = False
+            record.subtotal = Decimal("0")
     next_number = max((record.line_number for record in draft_record.lines), default=0) + 1
     for line in draft.lines:
         # The engine may resolve a physical quantity without an explicit

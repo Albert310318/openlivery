@@ -298,6 +298,22 @@ def _server_stationery_items(db: Session, context: LeadContext, text: str) -> li
             description = re.sub(re.escape(brand), "", description, flags=re.I).strip(" ,.-")
         presentation = match.group("presentation")
         presentation_units = match.group("presentation_units")
+
+        # Normalize trailing package size in uncoded requests.
+        if not code:
+            description = re.sub(
+                r"\s+y\s*$", "", description, flags=re.I
+            ).strip(" ,.-")
+            if not presentation_units and normalize_search_text(
+                presentation
+            ) in {"caja", "cajita", "paquete", "paquetito"}:
+                size = re.search(
+                    r"\s+de\s+(\d+)\s+unidades?\s*$",
+                    description, flags=re.I,
+                )
+                if size:
+                    presentation_units = size.group(1)
+                    description = description[:size.start()].strip()
         if presentation_units:
             presentation = f"{presentation} de {presentation_units} unidades"
         items.append({
@@ -313,6 +329,18 @@ def _server_stationery_items(db: Session, context: LeadContext, text: str) -> li
 async def _server_stationery_completion(
     db: Session, context: LeadContext, text: str,
 ) -> Completion | None:
+    # Directed edits must reach the agent instead of the list parser.
+    normalized = normalize_search_text(text)
+    if re.search(
+        r"\b(cambia|cambiar|modifica|modificar|modifique|"
+        r"actualiza|actualizar|elimina|eliminar|quita|quitar|"
+        r"retira|retirar|conserva|conservar|manten|mantener|"
+        r"reemplaza|reemplazar|corrige|corregir|"
+        r"aumenta|aumentar|reduce|reducir)\b",
+        normalized,
+    ):
+        return None
+
     items = _server_stationery_items(db, context, text)
     if not items:
         return None

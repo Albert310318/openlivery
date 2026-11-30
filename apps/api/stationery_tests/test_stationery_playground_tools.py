@@ -20,7 +20,7 @@ from app.models_stationery_access import StationeryClientAdmin
 from app.models_stationery_conversation_drafts import StationeryConversationDraft
 from app.models_stationery_quotations import StationeryQuotation, StationeryQuotationPdf
 from app.services.leads import lead_context_from_conversation
-from app.services.tools.internal import execute_internal_tool
+from app.services.tools.internal import StationeryCatalogLookupInput, execute_internal_tool
 from app.services.tools import runner as tool_runner
 from app.services.tools.loop import _record
 from app.services.ai import Completion
@@ -368,6 +368,115 @@ def test_stationery_tool_normalizes_blank_optional_hints_and_quotes_by_descripti
     assert quote["total"] == "4.0000"
 
 
+def test_persistent_pending_line_can_be_modified_by_description_without_duplication(db):
+    """A description edit addresses its durable pending row, not a new row."""
+    client, conversation = _context(db)
+    context = lead_context_from_conversation(conversation)
+
+    def call(items, text):
+        result, failed = asyncio.run(execute_internal_tool(
+            db, "consultar_catalogo_papeleria", {"items": items},
+            replace(context, current_user_text=text),
+        ))
+        assert not failed, result
+        return json.loads(result)
+
+    call([{"description": "Marcador pastel lavable", "quantity": 1}], "Cotiza 1 marcador pastel lavable")
+    changed = call([
+        {"description": "Marcador pastel lavable", "quantity": 3, "action": "modify"},
+    ], "Cambia a 3 marcadores pastel lavables")
+
+    assert len(changed["lines"]) == 1
+    assert changed["lines"][0]["requested"]["quantity"] == 3
+    draft = db.scalar(select(StationeryConversationDraft).where(
+        StationeryConversationDraft.client_id == client.id,
+        StationeryConversationDraft.conversation_id == conversation.id,
+    ))
+    assert [(line.requested_description, line.commercial_quantity, line.review_status) for line in draft.lines] == [
+        ("Marcador pastel lavable", 3, "not_found"),
+    ]
+
+
+def test_persistent_pending_line_can_be_removed_by_description(db):
+    client, conversation = _context(db)
+    context = lead_context_from_conversation(conversation)
+
+    def call(items, text):
+        result, failed = asyncio.run(execute_internal_tool(
+            db, "consultar_catalogo_papeleria", {"items": items},
+            replace(context, current_user_text=text),
+        ))
+        assert not failed, result
+        return json.loads(result)
+
+    call([{"description": "Regla flexible neón", "quantity": 1}], "Agrega una regla flexible neón")
+    removed = call([
+        {"description": "Regla flexible neón", "quantity": 1, "action": "remove"},
+    ], "Elimina la regla flexible neón pendiente")
+
+    assert removed["lines"] == []
+    draft = db.scalar(select(StationeryConversationDraft).where(
+        StationeryConversationDraft.client_id == client.id,
+        StationeryConversationDraft.conversation_id == conversation.id,
+    ))
+    assert [(line.requested_description, line.review_status, line.subtotal) for line in draft.lines] == [
+        ("Regla flexible neón", "removed", Decimal("0")),
+    ]
+
+
+def test_removing_pending_dozen_line_keeps_commercial_count_and_unrelated_total(db):
+    """Removing 6 DOC cannot replay its 72 physical units as 72 DOC."""
+    client, conversation = _context(db)
+    version = db.scalar(select(StationeryCatalogVersion).where(StationeryCatalogVersion.client_id == client.id))
+    item = StationeryCatalogItem(
+        client_id=client.id, catalog_version_id=version.id, row_number=501,
+        code="PEN-6", description="Producto pendiente por docena", description_normalized="producto pendiente por docena",
+        brand="MV", presentation="UNI", price=Decimal("1.00"), availability_source="S", is_available=True,
+    )
+    db.add(item); db.flush()
+    db.add(StationeryCatalogPresentation(client_id=client.id, item_id=item.id, label="UNI", quantity=1, price=Decimal("1.00"), position=0))
+    db.commit()
+    context = lead_context_from_conversation(conversation)
+
+    def call(items, text):
+        result, failed = asyncio.run(execute_internal_tool(
+            db, "consultar_catalogo_papeleria", {"items": items},
+            replace(context, current_user_text=text),
+        ))
+        assert not failed, result
+        return json.loads(result)
+
+    first = call([
+        {"description": "Lápiz negro HB", "quantity": 2, "code": "LAP-1", "presentation": "UNI", "action": "add"},
+        {"description": "Producto pendiente por docena", "quantity": 6, "code": "PEN-6", "presentation": "DOC", "action": "add"},
+    ], "Agrega 2 LAP-1 y 6 docenas PEN-6")
+    assert first["total"] == "4.0000"
+    removed = call([
+        # Empty description is a valid coded natural-language deletion.
+        {"description": "", "quantity": 6, "code": "PEN-6", "presentation": "DOC", "action": "remove"},
+    ], "Elimina las 6 docenas PEN-6 pendientes")
+    assert removed["total"] == "4.0000"
+    assert [line["selected"]["code"] for line in removed["lines"]] == ["LAP-1"]
+    draft = db.scalar(select(StationeryConversationDraft).where(
+        StationeryConversationDraft.client_id == client.id,
+        StationeryConversationDraft.conversation_id == conversation.id,
+    ))
+    pending = next(line for line in draft.lines if line.requested_code == "PEN-6")
+    assert (pending.commercial_quantity, pending.physical_quantity, pending.review_status, pending.subtotal) == (6, 72, "removed", Decimal("0"))
+
+
+def test_catalog_lookup_accepts_coded_removal_with_blank_description_in_fourth_item():
+    """Regression for provider validation error ``items.3.description``."""
+    payload = StationeryCatalogLookupInput.model_validate({"items": [
+        {"description": "Cuaderno", "quantity": 1},
+        {"description": "Lápiz", "quantity": 1},
+        {"description": "Borrador", "quantity": 1},
+        {"description": "", "quantity": 1, "code": "LAP-1", "action": "remove"},
+    ]})
+    assert payload.items[3].description == ""
+    assert payload.items[3].code == "LAP-1"
+
+
 def test_stationery_tool_keeps_commercial_request_and_unit_equivalent(db):
     _client, conversation = _context(db)
     result, is_error = asyncio.run(execute_internal_tool(db, "consultar_catalogo_papeleria", {
@@ -654,3 +763,106 @@ def test_stationery_playground_exposes_catalog_tool_not_lead_or_advisor_tools(db
     assert "create_or_update_lead" not in captured["names"]
     assert "notify_sales_advisor" not in captured["names"]
     assert "COTIZACIÓN PRELIMINAR" in captured["instructions"]
+
+
+def _v9_catalog(db):
+    client, conversation = _context(db)
+    active_version = db.scalar(select(StationeryCatalogVersion).where(
+        StationeryCatalogVersion.client_id == client.id,
+        StationeryCatalogVersion.status == "active",
+    ))
+    active_version.status = "archived"
+    db.flush()
+    version = StationeryCatalogVersion(
+        client_id=client.id, version_number=2, status="active", source_filename="catalog-v2.xlsx",
+        source_sha256="b" * 64, source_sheet="Productos", row_count=3,
+    )
+    db.add(version)
+    db.flush()
+
+    def add(code, description, presentation, units, price):
+        item = StationeryCatalogItem(
+            client_id=client.id, catalog_version_id=version.id, row_number=1, code=code,
+            description=description, description_normalized=description.casefold(), brand="ARTESCO",
+            presentation=presentation, price=Decimal(price), availability_source="S", is_available=True,
+        )
+        db.add(item)
+        db.flush()
+        db.add(StationeryCatalogPresentation(
+            client_id=client.id, item_id=item.id, label=presentation, quantity=1,
+            physical_quantity=units, price=Decimal(price), position=0,
+        ))
+
+    add("LAP-295", "LÁPIZ TREND HB", "DOC", 12, "4.80")
+    add("BOR-201", "BORRADOR BLANCO CHICO", "CJT", 30, "11.00")
+    add("BOR-320", "BORRADOR FIDGET SPINNER", "CJT", 24, "77.80")
+    db.commit()
+    return client, conversation
+
+
+def test_v9_trailing_package_size_in_natural_language(db, monkeypatch):
+    client, conversation = _v9_catalog(db)
+    agent = db.get(Agent, conversation.agent_id)
+
+    async def must_not_call_model(*args, **kwargs):
+        raise AssertionError("Explicit commercial quantities must be parsed locally")
+
+    monkeypatch.setattr(tool_runner, "openai_tool_loop", must_not_call_model)
+    text = "Cotiza 4 docenas de lápices TREND HB ARTESCO y 1 caja de borradores FIDGET SPINNER ARTESCO de 24 unidades."
+    completion = asyncio.run(tool_runner.run_completion(
+        db, agent, "https://provider.invalid/v1", "test-key",
+        [{"role": "system", "content": "Base"}, {"role": "user", "content": text}],
+        tool_context=lead_context_from_conversation(conversation),
+    ))
+    assert "4 DOC de 12 × S/ 4.80 = S/ 19.20" in completion.text
+    assert "1 CJT de 24 × S/ 77.80 = S/ 77.80" in completion.text
+    assert "TOTAL: S/ 97.00" in completion.text
+    assert "PENDIENTE" not in completion.text
+
+
+def test_v9_selection_merges_existing_sku_and_persists_edits(db):
+    client, conversation = _v9_catalog(db)
+    context = lead_context_from_conversation(conversation)
+
+    def call(items, text):
+        result, failed = asyncio.run(execute_internal_tool(
+            db, "consultar_catalogo_papeleria", {"items": items},
+            replace(context, current_user_text=text),
+        ))
+        assert not failed, result
+        quote = json.loads(result)
+        db.commit()
+        db.expire_all()
+        return quote
+
+    def check(quote, total, expected):
+        assert Decimal(quote["total"]) == Decimal(total)
+        assert not quote["unresolved_line_numbers"]
+        assert sorted((line["selected"]["code"], line["selected"]["presentation"], Decimal(line["subtotal"])) for line in quote["lines"]) == sorted(expected)
+        draft = db.scalar(select(StationeryConversationDraft).where(
+            StationeryConversationDraft.client_id == client.id,
+            StationeryConversationDraft.conversation_id == conversation.id,
+        ))
+        assert sorted((line.selected_code, line.selected_presentation, Decimal(line.subtotal)) for line in draft.lines if line.review_status != "removed") == sorted(expected)
+
+    lap = {"description": "lápices TREND HB", "brand": "ARTESCO"}
+    bor = {"description": "borradores FIDGET SPINNER ARTESCO", "code": "BOR-320", "brand": "ARTESCO", "presentation": "caja de 24 unidades", "quantity": 1}
+    first = call([
+        {**lap, "quantity": 4, "presentation": "docenas"},
+        {**bor, "code": None},
+    ], "Cotiza 4 docenas de lápices TREND HB ARTESCO y 1 caja de borradores FIDGET SPINNER ARTESCO de 24 unidades.")
+    check(first, "97.00", [("LAP-295", "DOC", Decimal("19.20")), ("BOR-320", "CJT", Decimal("77.80"))])
+    pending = call([{"description": "lápices", "quantity": 24, "action": "add"}], "Agrega 2 docenas de lápices sin especificar marca ni modelo.")
+    assert Decimal(pending["total"]) == Decimal("97.00")
+    assert len(pending["unresolved_line_numbers"]) == 1
+    selected = call([
+        {"description": "lápices", "quantity": 6, "code": "LAP-295", "brand": "TREND", "presentation": "docenas", "action": "select"},
+        {**bor, "action": "preserve"},
+    ], "Selecciona el producto LAP-295 para las 2 docenas de lápices pendientes y súmalas a las 4 docenas existentes. Conserva la caja de borradores FIDGET.")
+    check(selected, "106.60", [("LAP-295", "DOC", Decimal("28.80")), ("BOR-320", "CJT", Decimal("77.80"))])
+    modified = call([{**lap, "code": "LAP-295", "quantity": 3, "presentation": "docenas", "action": "modify"}], "Modifica la cantidad de lápices LAP-295 a 3 docenas y conserva la caja de borradores FIDGET.")
+    check(modified, "92.20", [("LAP-295", "DOC", Decimal("14.40")), ("BOR-320", "CJT", Decimal("77.80"))])
+    removed = call([{**bor, "action": "remove"}], "Elimina el producto BOR-320 de la cotización y conserva las 3 docenas de lápices LAP-295.")
+    check(removed, "14.40", [("LAP-295", "DOC", Decimal("14.40"))])
+    final = call([{**lap, "code": "LAP-295", "quantity": 5, "presentation": "docenas", "action": "modify"}], "Cambia la cantidad de lápices LAP-295 a 5 docenas.")
+    check(final, "24.00", [("LAP-295", "DOC", Decimal("24.00"))])
