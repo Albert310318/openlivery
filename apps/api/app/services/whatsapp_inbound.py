@@ -7,12 +7,13 @@ taken over. The caller is responsible for actually delivering the reply.
 """
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import String, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..config import trial_activation_eligible_since
@@ -25,6 +26,12 @@ from .payment_reviews import attach_payment_receipt
 from .providers import resolve_agent_credentials, resolve_provider_credentials
 from .restaurant import is_restaurant_client
 from .stationery_access import authorize_stationery_inbound_sender
+from .stationery_quotation_bridge import draft_quotation_for_seller
+from .stationery_quotation_conversation import handle_stationery_text, requests_public_quote_link
+from .stationery_public_review import correct_public_line, review_summary
+from ..models_stationery_quotations import StationeryQuotation
+from ..config import get_settings
+from ..security import stationery_quote_path
 from .subscriptions import prepare_activation_delivery
 from .tools import run_completion
 from .tools.runner import stationery_whatsapp_draft_quote, stationery_whatsapp_quote
@@ -192,6 +199,54 @@ async def process_inbound(
         logger.warning("Rejected unauthorized stationery inbound message")
         return InboundResult(accepted=False, mode="stationery_unauthorized")
 
+    if stationery_authorization.is_stationery_client:
+        # Seller commands can be handled before the generic conversation
+        # branch (for public-link requests), so dedupe them here as well.
+        existing_stationery = db.scalar(
+            select(Message).join(Conversation).where(
+                getattr(Conversation, channel_fk_field) == channel.id,
+                Message.external_message_id == inbound.external_message_id,
+            )
+        )
+        if existing_stationery:
+            return InboundResult(accepted=False, conversation_id=existing_stationery.conversation_id, mode="stationery_duplicate")
+        seller = stationery_authorization.seller
+        # Public-link requests and their review/approval commands are always
+        # bound to this authenticated seller and tenant.
+        review = re.fullmatch(r"\s*REVISAR\s+(MV-[0-9A-Fa-f]{8})\s*", inbound.text or "", re.I)
+        correction = re.fullmatch(r"\s*CORREGIR\s+(MV-[0-9A-Fa-f]{8})\s+(\d+)\s+(CODIGO|CANTIDAD|PRESENTACION)\s+(.+?)\s*", inbound.text or "", re.I)
+        if review or correction:
+            reply = review_summary(db, channel.client_id, seller.id, review.group(1)) if review else correct_public_line(
+                db, channel.client_id, seller.id, correction.group(1), int(correction.group(2)), correction.group(3), correction.group(4)
+            )
+            db.commit()
+            return InboundResult(accepted=True, reply=reply, mode="stationery_public_review")
+        product_confirmation = re.fullmatch(r"\s*(?:CONFIRMAR|CONFIRMO)\s+PRODUCTOS(?:\s+(MV-[0-9A-Fa-f]{8}))?\s*", inbound.text or "", re.I)
+        public_quote = None
+        if product_confirmation and product_confirmation.group(1):
+            prefix = product_confirmation.group(1).split("-", 1)[1]
+            public_quote = db.scalar(select(StationeryQuotation).where(
+                StationeryQuotation.client_id == channel.client_id,
+                StationeryQuotation.seller_id == seller.id,
+                StationeryQuotation.id.cast(String).ilike(prefix + "%"),
+            ).order_by(StationeryQuotation.created_at.desc()).limit(1))
+        elif not inbound.media_kind:
+            public_quote = db.scalar(select(StationeryQuotation).where(
+                StationeryQuotation.client_id == channel.client_id,
+                StationeryQuotation.seller_id == seller.id,
+                StationeryQuotation.status.in_({"buyer_data_pending", "buyer_data_confirmation", "ready_for_approval", "approved", "sent"}),
+            ).order_by(StationeryQuotation.created_at.desc()).limit(1))
+        if public_quote is not None:
+            reply = await handle_stationery_text(
+                db, client_id=channel.client_id, seller_id=seller.id, quotation_id=public_quote.id,
+                text=inbound.text, channel_key=f"{conversation_channel}:{channel.id}", adapter=stationery_document_adapter,
+            )
+            db.commit()
+            return InboundResult(accepted=True, reply=reply, mode="stationery_public_approval")
+        if not inbound.media_kind and requests_public_quote_link(inbound.text):
+            path = stationery_quote_path(str(seller.id), str(channel.client_id))
+            return InboundResult(accepted=True, reply=f"Este es tu enlace personal para clientes: {get_settings().frontend_url.rstrip('/')}{path}", mode="stationery_quote_link")
+
     fk_column = getattr(Conversation, channel_fk_field)
     received_at = now_utc()
 
@@ -295,18 +350,29 @@ async def process_inbound(
     stationery_command = " ".join((content or "").upper().split())
     completion = None
     if stationery_mode and not inbound.media_kind:
+        marker = f"WhatsApp quotation draft:{conversation.id}"
+        quote = db.scalar(select(StationeryQuotation).where(
+            StationeryQuotation.client_id == channel.client_id,
+            StationeryQuotation.seller_id == stationery_authorization.seller.id,
+            StationeryQuotation.original_text == marker,
+        ).order_by(StationeryQuotation.created_at.desc()).limit(1))
         if stationery_command in {"LISTO", "COTIZAR"}:
-            completion = stationery_whatsapp_draft_quote(db, lead_context)
-            if completion is None:
-                completion = Completion("Aún no hay productos cotizados. Envía la lista antes de escribir LISTO.", 0, 0)
-        elif stationery_command in {"CONFIRMAR PRODUCTOS", "CONFIRMO PRODUCTOS"}:
-            draft = stationery_whatsapp_draft_quote(db, lead_context)
-            if draft is None:
-                completion = Completion("No puedo confirmar una cotización sin productos. Envía primero la lista para cotizarla.", 0, 0)
-            elif "PENDIENTE DE SELECCIÓN" in draft.text:
-                completion = Completion("No puedo confirmar todavía: hay productos pendientes de selección. Revisa la cotización mostrada.", 0, 0)
-            else:
-                completion = Completion("Productos confirmados sobre la cotización V10 mostrada. No se generará ninguna solicitud vacía.", 0, 0)
+            try:
+                quote = draft_quotation_for_seller(db, context=lead_context, seller_id=stationery_authorization.seller.id)
+                completion = Completion(
+                    review_summary(db, channel.client_id, stationery_authorization.seller.id, f"MV-{str(quote.id).split('-')[0].upper()}"), 0, 0,
+                )
+            except Exception:
+                completion = Completion("Aún no hay productos cotizados o falta seleccionar una presentación. Envía o corrige la lista antes de escribir LISTO.", 0, 0)
+        elif quote is not None:
+            response = await handle_stationery_text(
+                db, client_id=channel.client_id, seller_id=stationery_authorization.seller.id,
+                quotation_id=quote.id, text=content,
+                channel_key=f"{conversation_channel}:{channel.id}", adapter=stationery_document_adapter,
+            )
+            completion = Completion(response, 0, 0)
+        elif stationery_command in {"CONFIRMAR PRODUCTOS", "CONFIRMO PRODUCTOS", "CONFIRMO", "CONFIRMAR"}:
+            completion = Completion("No puedo confirmar una cotización sin productos. Envía primero la lista para cotizarla.", 0, 0)
         else:
             completion = await stationery_whatsapp_quote(db, lead_context, content)
 

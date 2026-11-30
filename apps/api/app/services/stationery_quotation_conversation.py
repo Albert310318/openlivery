@@ -54,7 +54,14 @@ async def handle_stationery_text(db: Session, *, client_id: uuid.UUID, seller_id
             if adapter is None: return f"Proforma aprobada y PDF generado: {generated.filename}."
             await deliver_approved_pdf(db, client_id=client_id, quotation_id=quote.id, channel_key=channel_key, adapter=adapter)
             return "Listo, te envié la proforma en PDF."
-        if quote.status in {"approved", "sent"}: return "Esta cotización ya fue aprobada."
+        if quote.status == "approved":
+            if upper not in {"REENVIAR PDF", "REINTENTAR ENVÍO"}:
+                return "La cotización ya fue aprobada. Escribe REENVIAR PDF si necesitas reintentar el envío."
+            if adapter is None:
+                return "La proforma está aprobada y lista para enviar."
+            await deliver_approved_pdf(db, client_id=client_id, quotation_id=quote.id, channel_key=channel_key, adapter=adapter)
+            return "Listo, te envié la proforma en PDF."
+        if quote.status == "sent": return "Esta cotización ya fue enviada."
         return "Tu cotización sigue en preparación. Escribe LISTO cuando termines de enviar la lista."
     except DeliveryUncertain:
         return "El envío quedó pendiente de verificación. No lo reenviaré automáticamente."

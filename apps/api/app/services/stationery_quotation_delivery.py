@@ -88,7 +88,11 @@ async def deliver_approved_pdf(
     if row is not None:
         if row.status == "sent": return row
         if row.status == "unknown": raise DeliveryError("delivery outcome requires provider reconciliation")
-        if row.status == "failed": raise DeliveryError("failed delivery requires explicit operator reconciliation")
+        # An explicit transport failure is safe to retry: no external id was
+        # accepted.  Reuse this idempotency row/PDF instead of making another
+        # quotation or document.
+        if row.status == "failed":
+            row.status, row.error = "pending", None
     else:
         row = StationeryQuotationDelivery(
             client_id=client_id, quotation_id=quote.id, seller_id=seller.id, pdf_id=pdf.id,

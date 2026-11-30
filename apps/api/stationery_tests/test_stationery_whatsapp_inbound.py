@@ -391,12 +391,12 @@ def test_stationery_whatsapp_uses_v10_instead_of_the_legacy_buyer_workflow():
         products = asyncio.run(process_inbound(db, channel, _inbound("flow-3", sender, text="CONFIRMAR PRODUCTOS"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
         duplicate = asyncio.run(process_inbound(db, channel, _inbound("flow-3", sender, text="CONFIRMAR PRODUCTOS"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
         assert quoted.mode == closed.mode == products.mode == "ai"
-        assert "TOTAL: S/ 11.00" in (closed.reply or "")
-        assert "solicitud vacía" in (products.reply or "")
+        assert "Cuaderno ×2" in (closed.reply or "") and "Total: S/ 11.0000" in (closed.reply or "")
+        assert "nombre completo" in (products.reply or "")
         assert duplicate.accepted is False
         assert db.scalar(select(func.count()).select_from(StationeryQuotation).where(
             StationeryQuotation.client_id == stationery.id,
-        )) == 0
+        )) == 1
     finally:
         db.close()
 
@@ -438,15 +438,17 @@ def test_whatsapp_v10_renders_quote_on_listo_and_never_confirms_an_empty_request
             conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id",
         ))
 
-        for reply in (quoted.reply, ready.reply):
-            assert "LAP-TREND-HB" in (reply or "")
-            assert "3 DOC" in (reply or "")
-            assert "S/ 8.50" in (reply or "")
-            assert "TOTAL: S/ 25.50" in (reply or "")
-        assert "solicitud vacía" in (confirmed.reply or "")
+        assert "LAP-TREND-HB" in (quoted.reply or "")
+        assert "3 DOC" in (quoted.reply or "")
+        assert "S/ 8.50" in (quoted.reply or "")
+        assert "TOTAL: S/ 25.50" in (quoted.reply or "")
+        assert "MV-" in (ready.reply or "")
+        assert "Lápices TREND HB ×3" in (ready.reply or "")
+        assert "Total: S/ 25.5000" in (ready.reply or "")
+        assert "nombre completo" in (confirmed.reply or "")
         assert db.scalar(select(func.count()).select_from(StationeryQuotation).where(
             StationeryQuotation.client_id == stationery.id,
-        )) == 0
+        )) == 1
     finally:
         db.close()
 
