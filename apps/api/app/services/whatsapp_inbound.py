@@ -7,7 +7,6 @@ taken over. The caller is responsible for actually delivering the reply.
 """
 
 import logging
-import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -19,22 +18,16 @@ from sqlalchemy.orm import Session, selectinload
 from ..config import trial_activation_eligible_since
 from ..models import Agent, Conversation, Message, now_utc
 from .knowledge import build_system_prompt, retrieve_knowledge
+from .ai import Completion
 from .leads import ensure_whatsapp_contact_lead, lead_context_from_conversation
 from .media import describe_image, transcribe_audio
 from .payment_reviews import attach_payment_receipt
 from .providers import resolve_agent_credentials, resolve_provider_credentials
 from .restaurant import is_restaurant_client
 from .stationery_access import authorize_stationery_inbound_sender
-from .stationery_quotation_collection import StationeryCollectionError, collect_inbound_evidence
-from .stationery_quotation_conversation import handle_stationery_text, requests_public_quote_link
-from .stationery_public_review import correct_public_line, review_summary
-from .stationery_public_notification import notify_public_request
-from ..models_stationery_quotations import StationeryQuotation
-from ..config import get_settings
-from ..security import stationery_quote_path
-from .stationery_quotation_delivery import WhatsAppDocumentAdapter
 from .subscriptions import prepare_activation_delivery
 from .tools import run_completion
+from .tools.runner import stationery_whatsapp_draft_quote, stationery_whatsapp_quote
 from .usage import record_usage
 from .welcome_flyer import create_welcome_flyer_message, flyer_transport_payload
 
@@ -174,7 +167,7 @@ async def process_inbound(
     conversation_channel: str,
     channel_fk_field: str,
     activation_channel: str | None = None,
-    stationery_document_adapter: WhatsAppDocumentAdapter | None = None,
+    stationery_document_adapter: object | None = None,
 ) -> InboundResult:
     """Run the shared pipeline for one inbound message.
 
@@ -199,67 +192,6 @@ async def process_inbound(
         logger.warning("Rejected unauthorized stationery inbound message")
         return InboundResult(accepted=False, mode="stationery_unauthorized")
 
-    if stationery_authorization.is_stationery_client:
-        seller = stationery_authorization.seller
-        # Best-effort retry for requests retained while this seller's channel was disconnected.
-        pending = db.scalar(select(StationeryQuotation.id).where(StationeryQuotation.client_id == channel.client_id, StationeryQuotation.seller_id == seller.id, StationeryQuotation.status == "review").order_by(StationeryQuotation.created_at).limit(1))
-        if pending:
-            try: await notify_public_request(db, client_id=channel.client_id, quotation_id=pending)
-            except Exception: db.rollback()
-        review = re.fullmatch(r"\s*REVISAR\s+(MV-[0-9A-Fa-f]{8})\s*", inbound.text or "", re.I)
-        correction = re.fullmatch(r"\s*CORREGIR\s+(MV-[0-9A-Fa-f]{8})\s+(\d+)\s+(CODIGO|CANTIDAD|PRESENTACION)\s+(.+?)\s*", inbound.text or "", re.I)
-        if review or correction:
-            if review:
-                reply = review_summary(db, channel.client_id, seller.id, review.group(1))
-            else:
-                reply = correct_public_line(db, channel.client_id, seller.id, correction.group(1), int(correction.group(2)), correction.group(3), correction.group(4))
-            db.commit()
-            return InboundResult(accepted=True, reply=reply, mode="stationery_public_review")
-        # This is not quotation evidence. Authorization above binds the trusted
-        # sender to exactly one active seller before their own link is returned.
-        if not inbound.media_kind and requests_public_quote_link(inbound.text):
-            seller = stationery_authorization.seller
-            path = stationery_quote_path(str(seller.id), str(channel.client_id))
-            return InboundResult(accepted=True, reply=f"Este es tu enlace personal para clientes: {get_settings().frontend_url.rstrip('/')}{path}", mode="stationery_quote_link")
-        # Stage 3 ends here for Papelería: it records only authenticated
-        # evidence.  OCR, catalog matching, commercial replies and delivery
-        # remain deliberately deferred to later stages.
-        try:
-            collected = collect_inbound_evidence(
-                db,
-                client_id=channel.client_id,
-                seller_id=stationery_authorization.seller.id,
-                agent_id=agent.id,
-                channel_key=f"{conversation_channel}:{channel.id}",
-                external_message_id=inbound.external_message_id,
-                text=inbound.text,
-                media_kind=inbound.media_kind,
-                media_data=inbound.media_bytes,
-                media_mime=inbound.media_mime,
-                media_filename=inbound.media_filename,
-                received_at=inbound.message_timestamp,
-            )
-            db.commit()
-        except StationeryCollectionError:
-            db.rollback()
-            return InboundResult(accepted=False, mode="stationery_collection_unavailable")
-        reply = None
-        # Once LISTO/COTIZAR closed collection, subsequent authenticated text
-        # belongs to the same quotation even though it is not new evidence.
-        # Do not replay an inbound message that collection marked as duplicate.
-        if (
-            collected.quotation_id
-            and not inbound.media_kind
-            and collected.mode != "duplicate"
-        ):
-            reply = await handle_stationery_text(
-                db, client_id=channel.client_id, seller_id=stationery_authorization.seller.id,
-                quotation_id=collected.quotation_id, text=inbound.text,
-                channel_key=f"{conversation_channel}:{channel.id}", adapter=stationery_document_adapter,
-            )
-            db.commit()
-        return InboundResult(accepted=collected.accepted, reply=reply, mode=f"stationery_{collected.mode}")
-
     fk_column = getattr(Conversation, channel_fk_field)
     received_at = now_utc()
 
@@ -272,7 +204,10 @@ async def process_inbound(
         )
     )
     if existing:
-        return InboundResult(accepted=False, conversation_id=existing.conversation_id)
+        return InboundResult(
+            accepted=False, conversation_id=existing.conversation_id,
+            mode="stationery_duplicate" if stationery_authorization.is_stationery_client else None,
+        )
 
     conversation = db.scalar(
         select(Conversation)
@@ -298,6 +233,10 @@ async def process_inbound(
         )
         db.add(conversation)
         db.flush()
+    elif stationery_authorization.is_stationery_client and conversation.agent_id != agent.id:
+        # A seller's V10 draft is bound to the channel agent that owns the
+        # conversation.  Do not let a later channel reassignment reuse it.
+        return InboundResult(accepted=False, conversation_id=conversation.id, mode="stationery_agent_mismatch")
     elif inbound.sender_name:
         conversation.contact_name = inbound.sender_name
 
@@ -322,7 +261,10 @@ async def process_inbound(
     db.add(visitor_message)
     db.commit()
     blocked_reason = _automation_block_reason(inbound)
-    if blocked_reason:
+    # Authorized stationery sellers use the deterministic V10 engine below;
+    # unlike general AI automation it has no provider side effect and must not
+    # be skipped merely because an older bridge omitted a timestamp.
+    if blocked_reason and not stationery_authorization.is_stationery_client:
         logger.warning(
             "Inbound automation skipped: reason=%s external_message_id=%s",
             blocked_reason,
@@ -349,14 +291,33 @@ async def process_inbound(
     if conversation.mode == "human":
         return InboundResult(accepted=True, conversation_id=conversation.id, mode="human")
 
+    stationery_mode = stationery_authorization.is_stationery_client
+    stationery_command = " ".join((content or "").upper().split())
+    completion = None
+    if stationery_mode and not inbound.media_kind:
+        if stationery_command in {"LISTO", "COTIZAR"}:
+            completion = stationery_whatsapp_draft_quote(db, lead_context)
+            if completion is None:
+                completion = Completion("Aún no hay productos cotizados. Envía la lista antes de escribir LISTO.", 0, 0)
+        elif stationery_command in {"CONFIRMAR PRODUCTOS", "CONFIRMO PRODUCTOS"}:
+            draft = stationery_whatsapp_draft_quote(db, lead_context)
+            if draft is None:
+                completion = Completion("No puedo confirmar una cotización sin productos. Envía primero la lista para cotizarla.", 0, 0)
+            elif "PENDIENTE DE SELECCIÓN" in draft.text:
+                completion = Completion("No puedo confirmar todavía: hay productos pendientes de selección. Revisa la cotización mostrada.", 0, 0)
+            else:
+                completion = Completion("Productos confirmados sobre la cotización V10 mostrada. No se generará ninguna solicitud vacía.", 0, 0)
+        else:
+            completion = await stationery_whatsapp_quote(db, lead_context, content)
+
     credentials = resolve_agent_credentials(db, agent)
-    if not agent.is_active or not credentials or not agent.model.strip():
+    if completion is None and (not agent.is_active or not credentials or not agent.model.strip()):
         channel.last_error = "A message was received, but the assigned agent is not ready (model or provider key missing)."
         channel.updated_at = now_utc()
         db.commit()
         return InboundResult(accepted=True, conversation_id=conversation.id, mode="ai")
 
-    knowledge = await retrieve_knowledge(db, agent, content)
+    knowledge = await retrieve_knowledge(db, agent, content) if completion is None else None
     db.refresh(conversation)
     history = db.scalars(
         select(Message)
@@ -366,21 +327,16 @@ async def process_inbound(
     ).all()
     history = list(reversed(history))
     messages = [
-        {"role": "system", "content": build_system_prompt(agent, knowledge.text, db)},
+        {"role": "system", "content": build_system_prompt(agent, knowledge.text, db) if knowledge else ""},
         *[{"role": item.role, "content": item.content} for item in history],
     ]
-    base_url, api_key = credentials
+    base_url, api_key = credentials or ("", "")
     try:
-        completion = await run_completion(
-            db,
-            agent,
-            base_url,
-            api_key,
-            messages,
-            tool_context=lead_context,
-            temperature=agent.temperature,
-            max_tokens=agent.max_tokens,
-        )
+        if completion is None:
+            completion = await run_completion(
+                db, agent, base_url, api_key, messages, tool_context=lead_context,
+                temperature=agent.temperature, max_tokens=agent.max_tokens,
+            )
     except Exception as exc:
         channel.last_error = f"Message received, but the agent could not reply: {str(exc)[:400]}"
         channel.updated_at = now_utc()
@@ -396,7 +352,7 @@ async def process_inbound(
         conversation_id=conversation.id,
         role="assistant",
         content=reply_text,
-        sources=knowledge.sources,
+        sources=knowledge.sources if knowledge else [],
         tool_calls=completion.tool_calls,
         sender_type="ai",
         sender_name=agent.name,

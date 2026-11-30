@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.database import Base
 from app.models import Agency, Agent, Client, Conversation, Message, User, WhatsAppChannel, now_utc
 from app.models_stationery_access import StationeryAuthorizedSeller, StationeryClientAdmin
-from app.models_stationery import StationeryCatalogItem, StationeryCatalogVersion
+from app.models_stationery import StationeryCatalogItem, StationeryCatalogPresentation, StationeryCatalogVersion
 from app.models_stationery_quotations import StationeryQuotation, StationeryQuotationExtraction, StationeryQuotationLine, StationeryQuotationProcessingJob, StationeryQuotationSource
 from app.routers.whatsapp_cloud_webhook import _handle_message, _parse_message
 from app.services.stationery_access import authorize_stationery_inbound_sender
@@ -171,7 +171,29 @@ def test_authorized_sender_is_deduplicated_and_restaurant_flow_is_not_gated():
         assert duplicate.accepted is False and duplicate.mode == "stationery_duplicate"
         assert restaurant.accepted is True
         assert stationery_inbound_is_rejected(db, restaurant_channel, _inbound("check", "51900000000")) is False
-        assert db.scalar(select(func.count()).select_from(Message)) == 1
+        # V10 persists the authorized seller's inbound turn as the durable
+        # conversation context.  Assert tenant and conversation boundaries,
+        # not just the aggregate count: neither message may leak into the
+        # other client's conversation.
+        stationery_conversation = db.scalar(select(Conversation).where(
+            Conversation.client_id == channel.client_id,
+            Conversation.external_chat_id == "51987654321",
+        ))
+        restaurant_conversation = db.scalar(select(Conversation).where(
+            Conversation.client_id == restaurant_channel.client_id,
+            Conversation.external_chat_id == "51900000000",
+        ))
+        assert stationery_conversation is not None and restaurant_conversation is not None
+        assert stationery_conversation.id != restaurant_conversation.id
+        stationery_messages = db.scalars(select(Message).where(
+            Message.conversation_id == stationery_conversation.id,
+        )).all()
+        restaurant_messages = db.scalars(select(Message).where(
+            Message.conversation_id == restaurant_conversation.id,
+        )).all()
+        assert len(stationery_messages) == len(restaurant_messages) == 1
+        assert all(message.conversation_id == stationery_conversation.id for message in stationery_messages)
+        assert all(message.conversation_id == restaurant_conversation.id for message in restaurant_messages)
     finally:
         db.close()
 
@@ -200,17 +222,9 @@ def test_stationery_qr_uses_its_assigned_agent_and_never_falls_back_to_first_act
             conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id",
         ))
         assert result.accepted is True
-        quote = db.scalar(select(StationeryQuotation).where(StationeryQuotation.client_id == stationery.id))
-        assert quote is not None
-        assert quote.agent_id == quote_agent.id
-
-        resolved: list[uuid.UUID] = []
-        monkeypatch.setattr(
-            "app.services.stationery_quotation_processing.resolve_agent_credentials",
-            lambda _db, agent: (resolved.append(agent.id) or ("https://provider.invalid", "test-key")),
-        )
-        real_vision_extractor(db, quote)
-        assert resolved == [quote_agent.id]
+        conversation = db.scalar(select(Conversation).where(Conversation.client_id == stationery.id))
+        assert conversation is not None
+        assert conversation.agent_id == quote_agent.id
 
         first_agent = db.scalar(select(Agent).where(
             Agent.client_id == stationery.id,
@@ -224,9 +238,8 @@ def test_stationery_qr_uses_its_assigned_agent_and_never_falls_back_to_first_act
             conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id",
         ))
         assert cross_agent.accepted is False
-        assert cross_agent.mode == "stationery_collection_unavailable"
-        assert quote.agent_id == quote_agent.id
-        assert db.scalar(select(func.count()).select_from(StationeryQuotationSource)) == 1
+        assert cross_agent.mode == "stationery_agent_mismatch"
+        assert conversation.agent_id == quote_agent.id
 
         channel.agent_id = quote_agent.id
         quote_agent.is_active = False
@@ -237,7 +250,7 @@ def test_stationery_qr_uses_its_assigned_agent_and_never_falls_back_to_first_act
         ))
         assert unavailable.accepted is False
         assert unavailable.mode == "assigned_agent_unavailable"
-        assert db.scalar(select(func.count()).select_from(StationeryQuotationSource)) == 1
+        assert db.scalar(select(func.count()).select_from(StationeryQuotationSource)) == 0
     finally:
         db.close()
 
@@ -357,7 +370,7 @@ def test_close_new_reopen_and_duplicate_controls_are_safe():
         db.close()
 
 
-def test_closed_collection_conversation_requires_each_confirmation_step_once():
+def test_stationery_whatsapp_uses_v10_instead_of_the_legacy_buyer_workflow():
     db, stationery, _other, channel, _restaurant_channel = _seeded_db()
     try:
         version = db.scalar(select(StationeryCatalogVersion).where(StationeryCatalogVersion.client_id == stationery.id))
@@ -366,24 +379,74 @@ def test_closed_collection_conversation_requires_each_confirmation_step_once():
             description="Cuaderno", description_normalized="cuaderno", brand="", presentation="UND",
             price=Decimal("5.50"), availability_source="S", is_available=True,
         ))
+        item = db.scalar(select(StationeryCatalogItem).where(StationeryCatalogItem.client_id == stationery.id))
+        db.add(StationeryCatalogPresentation(
+            client_id=stationery.id, item_id=item.id, label="UND", quantity=1,
+            price=Decimal("5.50"), position=0,
+        ))
         db.commit()
         sender = "51987654321"
-        asyncio.run(process_inbound(db, channel, _inbound("flow-1", sender, text="2 Cuaderno"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
+        quoted = asyncio.run(process_inbound(db, channel, _inbound("flow-1", sender, text="2 unidades Cuaderno"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
         closed = asyncio.run(process_inbound(db, channel, _inbound("flow-2", sender, text="LISTO"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
-        quote = db.scalar(select(StationeryQuotation).where(StationeryQuotation.client_id == stationery.id))
-        asyncio.run(process_quotation(db, quotation_id=quote.id))
-        db.commit()
         products = asyncio.run(process_inbound(db, channel, _inbound("flow-3", sender, text="CONFIRMAR PRODUCTOS"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
         duplicate = asyncio.run(process_inbound(db, channel, _inbound("flow-3", sender, text="CONFIRMAR PRODUCTOS"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
-        name = asyncio.run(process_inbound(db, channel, _inbound("flow-4", sender, text="Ana Pérez"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
-        document = asyncio.run(process_inbound(db, channel, _inbound("flow-5", sender, text="DNI 12345678"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
-        validity = asyncio.run(process_inbound(db, channel, _inbound("flow-6", sender, text="7 días"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
-        approved = asyncio.run(process_inbound(db, channel, _inbound("flow-7", sender, text="CONFIRMO"), conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id"))
-        assert closed.mode == "stationery_closed"
-        assert "nombre completo" in (products.reply or "")
-        assert duplicate.mode == "stationery_duplicate" and duplicate.reply is None
-        assert "DNI" in (name.reply or "") and "vigencia" in (document.reply or "")
-        assert "CONFIRMO" in (validity.reply or "") and "PDF generado" in (approved.reply or "")
+        assert quoted.mode == closed.mode == products.mode == "ai"
+        assert "TOTAL: S/ 11.00" in (closed.reply or "")
+        assert "solicitud vacía" in (products.reply or "")
+        assert duplicate.accepted is False
+        assert db.scalar(select(func.count()).select_from(StationeryQuotation).where(
+            StationeryQuotation.client_id == stationery.id,
+        )) == 0
+    finally:
+        db.close()
+
+
+def test_whatsapp_v10_renders_quote_on_listo_and_never_confirms_an_empty_request():
+    """Production regression: an authorized seller's LISTO must expose V10 prices.
+
+    This exercises the shared inbound path, rather than Playground, and proves
+    that the legacy quotation-collection workflow cannot create its empty
+    ``StationeryQuotation`` from a product confirmation.
+    """
+    db, stationery, _other, channel, _restaurant_channel = _seeded_db()
+    try:
+        version = db.scalar(select(StationeryCatalogVersion).where(StationeryCatalogVersion.client_id == stationery.id))
+        item = StationeryCatalogItem(
+            client_id=stationery.id, catalog_version_id=version.id, row_number=1,
+            code="LAP-TREND-HB", description="Lápices TREND HB",
+            description_normalized="lápices trend hb", brand="ARTESCO", presentation="DOC",
+            price=Decimal("8.50"), availability_source="S", is_available=True,
+        )
+        db.add(item); db.flush()
+        db.add(StationeryCatalogPresentation(
+            client_id=stationery.id, item_id=item.id, label="DOC", quantity=12,
+            price=Decimal("8.50"), position=0,
+        ))
+        db.commit()
+
+        sender = "51987654321"
+        quoted = asyncio.run(process_inbound(
+            db, channel, _inbound("v10-1", sender, text="Hola, necesito cotizar 3 docenas de lápices TREND HB ARTESCO."),
+            conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id",
+        ))
+        ready = asyncio.run(process_inbound(
+            db, channel, _inbound("v10-2", sender, text="LISTO"),
+            conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id",
+        ))
+        confirmed = asyncio.run(process_inbound(
+            db, channel, _inbound("v10-3", sender, text="CONFIRMAR PRODUCTOS"),
+            conversation_channel="whatsapp", channel_fk_field="whatsapp_channel_id",
+        ))
+
+        for reply in (quoted.reply, ready.reply):
+            assert "LAP-TREND-HB" in (reply or "")
+            assert "3 DOC" in (reply or "")
+            assert "S/ 8.50" in (reply or "")
+            assert "TOTAL: S/ 25.50" in (reply or "")
+        assert "solicitud vacía" in (confirmed.reply or "")
+        assert db.scalar(select(func.count()).select_from(StationeryQuotation).where(
+            StationeryQuotation.client_id == stationery.id,
+        )) == 0
     finally:
         db.close()
 

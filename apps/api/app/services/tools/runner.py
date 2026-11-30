@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from ...models import Agent, AgentTool, Client, Lead, LeadConversation, Message
 from ...models_stationery import StationeryCatalogItem, StationeryCatalogVersion
 from ...models_stationery_access import StationeryClientAdmin
+from ...models_stationery_conversation_drafts import StationeryConversationDraft
 from ..stationery_catalog import normalize_search_text
 from ..ai import Completion, chat_completion
 from ..leads import LeadContext, trusted_whatsapp_phone
@@ -354,6 +355,62 @@ async def _server_stationery_completion(
     # Do not let a model rewrite the server result or ask to reconfirm a
     # resolved product/presentation.  The renderer uses only tool metadata.
     return _completed_stationery_quote(Completion("", 0, 0, tool_calls=calls))
+
+
+async def stationery_whatsapp_quote(db: Session, context: LeadContext, text: str) -> Completion | None:
+    """Run the V10 catalog engine for an authenticated WhatsApp turn.
+
+    This deliberately bypasses a provider when the turn is an explicit
+    commercial row.  It keeps the quantity, price and tenant checks identical
+    to Playground while making the inbound channel independent of model
+    credentials for a deterministic quote.
+    """
+    return await _server_stationery_completion(db, context, text)
+
+
+def stationery_whatsapp_draft_quote(db: Session, context: LeadContext) -> Completion | None:
+    """Render the already server-validated V10 draft for ``LISTO``.
+
+    Never reconstruct prices from message history.  The durable draft is
+    scoped by both tenant and conversation and is the sole source here.
+    """
+    draft = db.scalar(select(StationeryConversationDraft).where(
+        StationeryConversationDraft.client_id == context.client_id,
+        StationeryConversationDraft.conversation_id == context.conversation_id,
+    ))
+    if draft is None or not draft.lines:
+        return None
+    lines = []
+    for line in draft.lines:
+        included = bool(line.included_in_total)
+        row = {
+            "included_in_total": included,
+            "original_text": line.requested_description,
+            "status": line.review_status,
+        }
+        if included:
+            if not line.selected_code or not line.selected_presentation or line.price_per_presentation is None:
+                return None
+            row.update({
+                "selected": {
+                    "code": line.selected_code,
+                    "description": line.requested_description,
+                    "presentation_breakdown": [{
+                        "commercial_quantity": line.commercial_quantity,
+                        "presentation": line.selected_presentation,
+                        "units_per_presentation": line.presentation_units or 1,
+                        "price_per_presentation": str(line.price_per_presentation),
+                    }],
+                },
+                "subtotal": str(line.subtotal),
+            })
+        lines.append(row)
+    quote = {
+        "lines": lines,
+        "total": str(draft.total),
+        "quote_ready": all(line.included_in_total for line in draft.lines),
+    }
+    return _completed_stationery_quote(Completion("", 0, 0, tool_calls=[{"stationery_quote": quote}]))
 
 
 def _sales_qualification_rules(db: Session, agent: Agent, context: LeadContext) -> str:
