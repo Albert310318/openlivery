@@ -779,6 +779,43 @@ def _stationery_item_is_in_current_turn(item: StationeryCatalogLookupLine, turn_
     return len(set(meaningful) & set(text.split())) >= min(2, len(meaningful))
 
 
+def _stationery_item_is_explicit_readdition(item: StationeryCatalogLookupLine, turn_text: str) -> bool:
+    """Require the actual removed product to be named before restoring it.
+
+    ``_stationery_item_is_in_current_turn`` intentionally accepts a loose
+    description for ordinary catalog discovery.  That is too permissive for a
+    tombstone: a provider can pair the description of the item being edited
+    with a historical SKU.  A removed coded product therefore needs its own
+    code in the current turn; uncoded pending rows retain the conservative
+    description check.
+    """
+    text = normalize_search_text(turn_text)
+    if not text:
+        return False
+    if item.code:
+        code = normalize_search_text(item.code)
+        compact_text = re.sub(r"[^a-z0-9]", "", text)
+        compact_code = re.sub(r"[^a-z0-9]", "", code)
+        return bool(compact_code and compact_code in compact_text)
+    return _stationery_item_is_in_current_turn(item, turn_text)
+
+
+def _stationery_targets_removed_line(
+    item: StationeryCatalogLookupLine,
+    removed_records: list[StationeryConversationDraftLine],
+) -> bool:
+    """Resolve a possible reactivation against tenant-scoped tombstones."""
+    for record in removed_records:
+        record_code = (record.selected_code or record.requested_code or "").casefold()
+        if item.code and record_code and item.code.casefold() == record_code:
+            return True
+        if not item.code and item.description and (
+            normalize_search_text(item.description) == normalize_search_text(record.requested_description)
+        ):
+            return True
+    return False
+
+
 def _stationery_rejection_for_item(
     db: Session, client_id, item: StationeryCatalogLookupLine,
 ) -> str | None:
@@ -919,6 +956,10 @@ def _consult_stationery_catalog(
         StationeryConversationDraft.client_id == context.client_id,
         StationeryConversationDraft.conversation_id == context.conversation_id,
     ))
+    removed_records = (
+        [line for line in draft_record.lines if line.review_status == "removed"]
+        if draft_record is not None else []
+    )
     existing: list[StationeryCatalogLookupLine] = []
     if draft_record is not None:
         for stored in draft_record.lines:
@@ -1046,6 +1087,14 @@ def _consult_stationery_catalog(
     rejected_requests: list[str] = []
     accepted_rows: list[StationeryCatalogLookupLine] = []
     for item in incoming_rows:
+        # The durable draft, not conversation history or the provider's
+        # reconstructed quote, decides whether a product exists.  A tombstone
+        # may only be restored by an ADD that names that same product in this
+        # current user turn.  In particular, a MODIFY of LAP-295 cannot
+        # revive historical BOR-320 even if the provider sends both rows.
+        if _stationery_targets_removed_line(item, removed_records):
+            if item.action != "add" or not _stationery_item_is_explicit_readdition(item, turn_text):
+                continue
         # ADD/MODIFY/SELECT must be grounded in this turn.  PRESERVE and
         # REMOVE are allowed to refer to an existing durable row only.
         # A directed MODIFICAR is safe when it targets a durable SKU: it can

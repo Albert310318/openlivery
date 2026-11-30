@@ -866,3 +866,73 @@ def test_v9_selection_merges_existing_sku_and_persists_edits(db):
     check(removed, "14.40", [("LAP-295", "DOC", Decimal("14.40"))])
     final = call([{**lap, "code": "LAP-295", "quantity": 5, "presentation": "docenas", "action": "modify"}], "Cambia la cantidad de lápices LAP-295 a 5 docenas.")
     check(final, "24.00", [("LAP-295", "DOC", Decimal("24.00"))])
+
+
+def test_v9_removed_product_is_not_restored_by_model_history_during_quantity_change(db, monkeypatch):
+    """A provider replaying BOR-320 cannot overwrite its durable tombstone."""
+    client, conversation = _v9_catalog(db)
+    context = lead_context_from_conversation(conversation)
+
+    def call(items, text):
+        result, failed = asyncio.run(execute_internal_tool(
+            db, "consultar_catalogo_papeleria", {"items": items},
+            replace(context, current_user_text=text),
+        ))
+        assert not failed, result
+        db.commit()
+        db.expire_all()
+        return json.loads(result)
+
+    call([
+        {"description": "lápices TREND HB", "code": "LAP-295", "brand": "ARTESCO", "presentation": "docenas", "quantity": 3},
+        {"description": "borradores FIDGET SPINNER ARTESCO", "code": "BOR-320", "brand": "ARTESCO", "presentation": "caja de 24 unidades", "quantity": 1},
+    ], "Cotiza 3 docenas de lápices LAP-295 y 1 caja de BOR-320.")
+    call([
+        {"description": "borradores FIDGET SPINNER ARTESCO", "code": "BOR-320", "quantity": 1, "action": "remove"},
+    ], "Elimina BOR-320.")
+
+    async def model_replays_removed_product(*args):
+        tool_db, tool_context = args[7], args[8]
+        # This deliberately resembles a model reconstructing its previous
+        # quote: it supplies a historical BOR-320 together with the LAP-295
+        # change, and even gives BOR the current product's loose description.
+        # The real persistent draft must reject that stale row.
+        result, failed = await execute_internal_tool(tool_db, "consultar_catalogo_papeleria", {
+            "items": [
+                {"description": "lápices TREND HB", "code": "LAP-295", "quantity": 5, "presentation": "docenas", "action": "modify"},
+                {"description": "lápices", "code": "BOR-320", "quantity": 1, "presentation": "caja de 24 unidades", "action": "add"},
+            ],
+        }, tool_context)
+        calls = []
+        _record(calls, "consultar_catalogo_papeleria", {}, result, failed)
+        return Completion("actualizado", 0, 0, tool_calls=calls)
+
+    monkeypatch.setattr(tool_runner, "openai_tool_loop", model_replays_removed_product)
+    agent = db.get(Agent, conversation.agent_id)
+    completion = asyncio.run(tool_runner.run_completion(
+        db, agent, "https://provider.invalid/v1", "test-key",
+        [
+            {"role": "system", "content": "Base"},
+            {"role": "assistant", "content": "COTIZACIÓN PRELIMINAR: BOR-320 y LAP-295"},
+            {"role": "user", "content": "Cambia LAP-295 a 5 docenas."},
+        ],
+        tool_context=context,
+    ))
+    assert "LAP-295" in completion.text
+    assert "BOR-320" not in completion.text
+    db.commit()
+    db.expire_all()
+    draft = db.scalar(select(StationeryConversationDraft).where(
+        StationeryConversationDraft.client_id == client.id,
+        StationeryConversationDraft.conversation_id == conversation.id,
+    ))
+    assert [(line.selected_code, line.review_status, Decimal(line.subtotal)) for line in draft.lines] == [
+        ("LAP-295", "matched", Decimal("24.0000")),
+        ("BOR-320", "removed", Decimal("0")),
+    ]
+
+    restored = call([
+        {"description": "borradores FIDGET SPINNER ARTESCO", "code": "BOR-320", "quantity": 1, "presentation": "caja de 24 unidades", "action": "add"},
+    ], "Agrega nuevamente BOR-320 a la cotización.")
+    assert Decimal(restored["total"]) == Decimal("101.8000")
+    assert {line["selected"]["code"] for line in restored["lines"]} == {"LAP-295", "BOR-320"}
